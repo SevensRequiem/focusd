@@ -1,4 +1,4 @@
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
@@ -21,11 +21,19 @@ pub fn validate(text: &str, ncpus: u32) -> Result<(), String> {
 /// Reads at most the size cap. A missing file is an empty editor.
 pub fn load(path: &Path) -> io::Result<String> {
     let mut text = String::new();
-    let file = match File::open(path) {
+    // O_NONBLOCK (0o4000 on Linux) keeps open() on a FIFO from hanging the task.
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(0o4000)
+        .open(path)
+    {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(text),
         Err(e) => return Err(e),
     };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("rules.toml is not a regular file"));
+    }
     file.take(MAX_FILE_BYTES + 1).read_to_string(&mut text)?;
     Ok(text)
 }
@@ -124,6 +132,21 @@ mod tests {
         save(&path, "", 8).unwrap();
         assert_eq!(load(&path).unwrap(), "");
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fifo_is_rejected_without_blocking() {
+        let dir = scratch("fifo");
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("rules.toml");
+        let status = std::process::Command::new("mkfifo")
+            .arg("--")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(load(&fifo).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

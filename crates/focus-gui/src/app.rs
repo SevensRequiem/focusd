@@ -76,7 +76,10 @@ impl App {
                     });
                     ui.label(&u.app_id);
                     ui.label(u.cpu.map_or_else(|| "-".into(), |c| format!("{c:.1}")));
-                    ui.label(managed.map_or_else(String::new, |m| m.1.to_string()));
+                    ui.label(managed.map_or_else(String::new, |m| match m.1 {
+                        0 => "quota only".into(),
+                        w => w.to_string(),
+                    }));
                     ui.label(managed.map_or("", |m| m.2.as_str()));
                     ui.end_row();
                 }
