@@ -20,7 +20,6 @@ pub fn validate(text: &str, ncpus: u32) -> Result<(), String> {
 
 /// Reads at most the size cap. A missing file is an empty editor.
 pub fn load(path: &Path) -> io::Result<String> {
-    let mut text = String::new();
     // O_NONBLOCK (0o4000 on Linux) keeps open() on a FIFO from hanging the task.
     let file = match OpenOptions::new()
         .read(true)
@@ -28,14 +27,21 @@ pub fn load(path: &Path) -> io::Result<String> {
         .open(path)
     {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
         Err(e) => return Err(e),
     };
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("rules.toml is not a regular file"));
     }
-    file.take(MAX_FILE_BYTES + 1).read_to_string(&mut text)?;
-    Ok(text)
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(io::Error::other(format!(
+            "rules.toml is larger than {MAX_FILE_BYTES} bytes"
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "rules.toml is not valid UTF-8"))
 }
 
 /// Validates, then writes through a temp file in the same directory and a
@@ -147,6 +153,27 @@ mod tests {
             .unwrap();
         assert!(status.success());
         assert!(load(&fifo).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_content_is_an_error_not_an_empty_editor() {
+        let dir = scratch("badcontent");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rules.toml");
+        let cap = usize::try_from(MAX_FILE_BYTES).unwrap();
+
+        fs::write(&path, [b'#', 0xff, b'\n']).unwrap();
+        assert!(load(&path).unwrap_err().to_string().contains("UTF-8"));
+
+        let mut multibyte = "#".repeat(cap - 1);
+        multibyte.push('\u{e9}');
+        multibyte.push('\u{e9}');
+        fs::write(&path, &multibyte).unwrap();
+        assert!(load(&path).unwrap_err().to_string().contains("larger than"));
+
+        fs::write(&path, "#".repeat(cap)).unwrap();
+        assert_eq!(load(&path).unwrap().len(), cap);
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -30,6 +30,8 @@ pub struct Snapshot {
     pub rules_text: String,
     /// Bumped whenever `rules_text` is replaced, so the editor knows to reload its buffer.
     pub rules_gen: u64,
+    /// True only while the editor buffer reflects what was last read from, or written to, disk.
+    pub rules_loaded: bool,
     pub rules_busy: bool,
     pub rules_result: Option<Result<String, String>>,
     pub scx: ScxView,

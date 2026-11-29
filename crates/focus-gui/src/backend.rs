@@ -138,8 +138,12 @@ async fn load_rules(shared: &Shared, path: Option<PathBuf>) {
         Ok(text) => {
             s.rules_text = text;
             s.rules_gen += 1;
+            s.rules_loaded = true;
         }
-        Err(e) => s.rules_result = Some(Err(format!("loading rules: {e}"))),
+        Err(e) => {
+            s.rules_loaded = false;
+            s.rules_result = Some(Err(format!("loading rules: {e}")));
+        }
     });
 }
 

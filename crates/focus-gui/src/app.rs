@@ -97,7 +97,7 @@ impl App {
         let mut changed = false;
         ui.horizontal(|ui| {
             let save = ui.add_enabled(
-                r.error.is_none() && !snap.rules_busy,
+                r.error.is_none() && !snap.rules_busy && snap.rules_loaded,
                 egui::Button::new("Save and reload"),
             );
             if save.clicked() {
