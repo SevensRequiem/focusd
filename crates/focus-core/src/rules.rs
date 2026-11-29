@@ -1,7 +1,8 @@
 use std::{
     ffi::OsString,
-    fs::File,
+    fs::OpenOptions,
     io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -17,6 +18,8 @@ pub enum ConfigError {
     Io(#[from] io::Error),
     #[error("rules file is larger than {MAX_FILE_BYTES} bytes")]
     TooLarge,
+    #[error("rules path is not a regular file")]
+    NotRegular,
     #[error("parsing rules: {0}")]
     Parse(#[from] toml::de::Error),
     #[error("{what}: {field} = {value} is outside {min}..={max}")]
@@ -156,11 +159,20 @@ impl Config {
 /// # Errors
 /// I/O errors other than not-found, an oversized file, or invalid contents.
 pub fn load_config(path: &Path, ncpus: u32) -> Result<Config, ConfigError> {
-    let file = match File::open(path) {
+    // O_NONBLOCK keeps open() on a FIFO from blocking forever and does nothing
+    // for regular files. 0o4000 is its Linux value; libc isn't a dependency.
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(0o4000)
+        .open(path)
+    {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
         Err(e) => return Err(e.into()),
     };
+    if !file.metadata()?.is_file() {
+        return Err(ConfigError::NotRegular);
+    }
     let mut text = String::new();
     file.take(MAX_FILE_BYTES + 1).read_to_string(&mut text)?;
     if text.len() as u64 > MAX_FILE_BYTES {
@@ -191,6 +203,23 @@ fn config_path_from(xdg: Option<OsString>, home: Option<OsString>) -> Option<Pat
 mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("focus-core-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     const SAMPLE: &str = r#"
 [focus]
@@ -308,8 +337,8 @@ quota_percent = 200
 
     #[test]
     fn load_limits() {
-        let dir = std::env::temp_dir().join(format!("focus-core-{}", std::process::id()));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let tmp = TempDir::new("limits");
+        let dir = &tmp.0;
         let big = dir.join("big.toml");
         std::fs::write(&big, "#".repeat(70_000)).unwrap();
         assert!(matches!(load_config(&big, 4), Err(ConfigError::TooLarge)));
@@ -328,7 +357,22 @@ quota_percent = 200
                 .rules
                 .is_empty()
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_rejects_fifo_without_blocking() {
+        let tmp = TempDir::new("fifo");
+        let fifo = tmp.0.join("rules.toml");
+        let status = std::process::Command::new("mkfifo")
+            .arg("--")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(matches!(
+            load_config(&fifo, 4),
+            Err(ConfigError::NotRegular)
+        ));
     }
 
     #[test]

@@ -31,30 +31,31 @@ impl Unit {
     }
 
     /// `app-org.kde.konsole-4552.scope` gives `org.kde.konsole`. The XDG scheme
-    /// is `app[-<launcher>]-<id>-<random>`, so with a random part the last
-    /// `-` field is the id and a launcher such as `flatpak` is dropped.
+    /// is `app[-<launcher>]-<id>[-<random>].scope` or
+    /// `app[-<launcher>]-<id>[@<random>].service`, with a literal `-` in an id
+    /// escaped as `\x2d`. After dropping the random part the id is the last
+    /// `-` field, so a launcher such as `flatpak` is dropped.
     #[must_use]
     pub fn app_id(&self) -> String {
-        let name = self.name.as_str();
-        let (name, is_app) = name
+        let (rest, is_app) = self
+            .name
             .strip_prefix("app-")
-            .map_or((name, false), |n| (n, true));
-        let (stem, has_random) = if let Some(s) = name.strip_suffix(".service") {
-            s.rsplit_once('@').map_or((s, false), |(id, _)| (id, true))
+            .map_or((self.name.as_str(), false), |n| (n, true));
+        let stem = if let Some(s) = rest.strip_suffix(".service") {
+            s.rsplit_once('@').map_or(s, |(id, _)| id)
         } else {
-            let s = name.strip_suffix(".scope").unwrap_or(name);
+            let s = rest.strip_suffix(".scope").unwrap_or(rest);
             match s.rsplit_once('-') {
-                Some((id, pid)) if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) => {
-                    (id, true)
-                }
-                _ => (s, false),
+                Some((id, pid)) if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) => id,
+                _ => s,
             }
         };
-        let stem = match stem.rsplit_once('-') {
-            Some((_, id)) if is_app && has_random && !id.is_empty() => id,
-            _ => stem,
+        let id = if is_app {
+            stem.rsplit_once('-').map_or(stem, |(_, id)| id)
+        } else {
+            stem
         };
-        unescape(stem)
+        unescape(id)
     }
 }
 
@@ -239,7 +240,8 @@ mod tests {
             ("app-steam.service", "steam"),
             ("app-my\\x2dapp-12.scope", "my-app"),
             ("app-my\\x2dapp@abc.service", "my-app"),
-            ("app-foo-bar.scope", "foo-bar"),
+            ("app-foo-bar.scope", "bar"),
+            ("app-gnome-org.gnome.Foo.service", "org.gnome.Foo"),
             (
                 "app-flatpak-org.mozilla.firefox-1234.scope",
                 "org.mozilla.firefox",
@@ -250,7 +252,7 @@ mod tests {
             ),
             ("app-flatpak-my\\x2dapp-1.scope", "my-app"),
             ("app-flatpak-org.x@ab.service", "org.x"),
-            ("app-foo-1.5.scope", "foo-1.5"),
+            ("app-foo-1.5.scope", "1.5"),
             ("dbus-:1.2-org.x@0.service", "dbus-:1.2-org.x"),
             ("app-bad\\xzz-1.scope", "bad\\xzz"),
             ("app-trunc\\x2-1.scope", "trunc\\x2"),
@@ -261,7 +263,50 @@ mod tests {
         }
     }
 
+    fn root(uid: u32) -> String {
+        format!("/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/")
+    }
+
     proptest! {
+        #[test]
+        fn structured_paths_accepted_iff_tail_is_sane(
+            slices in prop::collection::vec("app-[a-z]{1,8}\\.slice", 0..=2),
+            unit in "app-[a-z.]{1,12}(-[0-9]{1,6}\\.scope|@[0-9a-f]{1,32}\\.service)",
+            tail in prop::collection::vec("[^/\n]{0,20}", 0..=3),
+            uid in any::<u32>(),
+        ) {
+            let mut path = slices.clone();
+            path.push(unit.clone());
+            let want = format!("{}{}", root(uid), path.join("/"));
+            path.extend(tail.iter().cloned());
+            let s = format!("0::{}{}\n", root(uid), path.join("/"));
+            let sane = tail.iter().all(|c| !matches!(c.as_str(), "" | "." | ".."));
+            let got = parse_cgroup(&s, uid);
+            prop_assert_eq!(got.is_some(), sane);
+            if let Some(u) = got {
+                prop_assert_eq!(u.name(), unit.as_str());
+                prop_assert_eq!(u.cgroup(), want);
+            }
+        }
+
+        #[test]
+        fn injected_junk_in_slice_or_unit_is_rejected(
+            slices in prop::collection::vec("app-[a-z]{1,8}\\.slice", 0..=2),
+            unit in "app-[a-z.]{1,12}(-[0-9]{1,6}\\.scope|@[0-9a-f]{1,32}\\.service)",
+            target in 0usize..3,
+            pos in 0usize..64,
+            junk in prop_oneof![Just('\r'), Just(' ')],
+            uid in any::<u32>(),
+        ) {
+            let mut path = slices;
+            path.push(unit);
+            let i = target % path.len();
+            let at = pos % (path[i].len() + 1);
+            path[i].insert(at, junk);
+            let s = format!("0::{}{}\n", root(uid), path.join("/"));
+            prop_assert_eq!(parse_cgroup(&s, uid), None);
+        }
+
         #[test]
         fn never_panics_and_only_accepts_app_units(
             suffix in "[a-z0-9.()/ \\\\\r\t@:_-]{0,60}",
