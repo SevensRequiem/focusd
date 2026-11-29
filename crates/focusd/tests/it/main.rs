@@ -42,10 +42,7 @@ async fn weight_and_quota_are_applied_and_restored() {
     let conn = zbus::Connection::session().await.unwrap();
     let uid = current_uid().unwrap();
     let sys = Systemd::new(&conn, uid).await.unwrap();
-    assert!(
-        sys.confirm_name(&unit).await.unwrap().is_some(),
-        "the transient unit should sit under app.slice"
-    );
+    let confirmed = sys.confirm_name(&unit).await.unwrap().unwrap();
     let ctl = Control {
         sys: sys.clone(),
         state: Arc::new(Mutex::new(Shared::default())),
@@ -58,16 +55,16 @@ async fn weight_and_quota_are_applied_and_restored() {
         weight: Some(777),
         quota: Some(250_000),
     };
-    ctl.apply(&unit, want, "test").await;
+    ctl.apply(&confirmed, want, "test").await;
     assert_eq!(sys.read_props(&unit).await.unwrap(), want);
     assert!(ctl.state.lock().managed.contains(&unit));
 
-    ctl.apply(&unit, Props::default(), "").await;
+    ctl.apply(&confirmed, Props::default(), "").await;
     assert_eq!(sys.read_props(&unit).await.unwrap(), orig);
     assert!(!ctl.state.lock().managed.contains(&unit));
 
     ctl.apply(
-        &unit,
+        &confirmed,
         Props {
             weight: Some(300),
             quota: None,

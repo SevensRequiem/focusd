@@ -110,6 +110,29 @@ macro_rules! read {
     }};
 }
 
+/// A unit the manager reported with `Id` equal to its name and a cgroup under
+/// the user's `app.slice`. Only [`Systemd`] builds one (the field is private)
+/// and `set_props` takes one, so no write reaches an unconfirmed unit.
+///
+/// ```compile_fail,E0423
+/// let u = focus_core::unit_for_pid(1, 0).unwrap();
+/// let _ = focusd::systemd::ConfirmedUnit(u);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmedUnit(Unit);
+
+impl ConfirmedUnit {
+    #[must_use]
+    pub fn unit(&self) -> &Unit {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.0.name()
+    }
+}
+
 /// The systemd calls that name a user-manager unit are asked of the
 /// manager, never taken from `/proc` alone.
 #[derive(Clone)]
@@ -156,33 +179,39 @@ impl Systemd {
 
     /// Reads a unit object's `Id` and `ControlGroup` and returns the unit only
     /// if the cgroup is under the user's `app.slice` and ends in that `Id`.
-    ///
-    /// # Errors
-    /// Any `D-Bus` failure.
-    pub async fn resolve(&self, path: ObjectPath<'_>) -> zbus::Result<Option<Unit>> {
+    async fn resolve(&self, path: ObjectPath<'_>) -> zbus::Result<Option<ConfirmedUnit>> {
         let id = read!(SysUnitProxy, &self.conn, &path, id);
         let cg = match kind(&id) {
             Some(Kind::Scope) => read!(ScopeProxy, &self.conn, &path, control_group),
             Some(Kind::Service) => read!(ServiceProxy, &self.conn, &path, control_group),
             None => return Ok(None),
         };
-        Ok(parse_cgroup(&format!("0::{cg}\n"), self.uid).filter(|u| u.name() == id))
+        Ok(parse_cgroup(&format!("0::{cg}\n"), self.uid)
+            .filter(|u| u.name() == id)
+            .map(ConfirmedUnit))
     }
 
-    /// True when the manager's unit for `pid` is exactly `parsed`.
+    /// The manager's unit for `pid`, if it is exactly `parsed` and confirmed.
     ///
     /// # Errors
     /// Any `D-Bus` failure.
-    pub async fn confirm_pid(&self, pid: u32, parsed: &Unit) -> zbus::Result<bool> {
+    pub async fn confirm_pid(
+        &self,
+        pid: u32,
+        parsed: &Unit,
+    ) -> zbus::Result<Option<ConfirmedUnit>> {
         let path = self.mgr.get_unit_by_pid(pid).await?;
-        Ok(self.resolve(path.as_ref()).await?.as_ref() == Some(parsed))
+        Ok(self
+            .resolve(path.as_ref())
+            .await?
+            .filter(|u| u.unit() == parsed))
     }
 
     /// The unit named `name`, if the manager has it under `app.slice`.
     ///
     /// # Errors
     /// Any `D-Bus` failure, `NoSuchUnit` included.
-    pub async fn confirm_name(&self, name: &str) -> zbus::Result<Option<Unit>> {
+    pub async fn confirm_name(&self, name: &str) -> zbus::Result<Option<ConfirmedUnit>> {
         let path = self.mgr.get_unit(name).await?;
         Ok(self
             .resolve(path.as_ref())
@@ -190,17 +219,17 @@ impl Systemd {
             .filter(|u| u.name() == name))
     }
 
-    /// Loaded `app-*` scopes and services, unchecked.
+    /// Names of the loaded `app-*` scopes and services, unchecked.
     ///
     /// # Errors
     /// Any `D-Bus` failure.
-    pub async fn list_app_units(&self) -> zbus::Result<Vec<(String, OwnedObjectPath)>> {
+    pub async fn list_app_units(&self) -> zbus::Result<Vec<String>> {
         Ok(self
             .mgr
             .list_units_by_patterns(&[], &["app-*.scope", "app-*.service"])
             .await?
             .into_iter()
-            .map(|r| (r.0, r.6))
+            .map(|r| r.0)
             .collect())
     }
 
@@ -227,9 +256,15 @@ impl Systemd {
     ///
     /// # Errors
     /// Any `D-Bus` failure; check [`is_gone`].
-    pub async fn set_props(&self, name: &str, props: &[(&'static str, u64)]) -> zbus::Result<()> {
+    pub async fn set_props(
+        &self,
+        unit: &ConfirmedUnit,
+        props: &[(&'static str, u64)],
+    ) -> zbus::Result<()> {
         let props: Vec<(&str, Variant<'_>)> =
             props.iter().map(|(k, v)| (*k, Variant::U64(*v))).collect();
-        self.mgr.set_unit_properties(name, true, &props).await
+        self.mgr
+            .set_unit_properties(unit.name(), true, &props)
+            .await
     }
 }

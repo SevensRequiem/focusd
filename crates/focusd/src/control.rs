@@ -9,14 +9,25 @@ use tokio::sync::{Notify, watch};
 use tracing::{debug, info, warn};
 use zbus::export::futures_core::Stream;
 use zbus::object_server::SignalEmitter;
-use zbus::{ObjectPath, OwnedObjectPath};
 
 use crate::managed::{self, Props, Val, unit_from_name};
 use crate::service::{FocusEvent, Focusd, SharedState, next, want};
-use crate::systemd::{Systemd, is_gone};
+use crate::systemd::{ConfirmedUnit, Systemd, is_gone};
+
+/// What the manager says about a unit name right now.
+enum Check {
+    Unit(ConfirmedUnit),
+    /// No such unit, or not under `app.slice`: nothing of ours to write to.
+    Gone,
+    /// The manager couldn't tell. Nothing is written, the record stays.
+    Failed,
+}
 
 /// Applies the weight policy to the user manager and tracks what it changed.
 /// Only the worker and the shutdown path call it, one after the other.
+///
+/// Every write takes a [`ConfirmedUnit`] the caller just got from the
+/// manager. Being in the managed set never stands in for that.
 pub struct Control {
     pub sys: Systemd,
     pub state: SharedState,
@@ -29,7 +40,7 @@ impl Control {
         let Some(dir) = self.runtime_dir.clone() else {
             return;
         };
-        let snapshot = self.state.lock().managed.originals();
+        let snapshot = self.state.lock().managed.saved();
         match tokio::task::spawn_blocking(move || managed::save(&dir, &snapshot)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => warn!(error = format!("{e:#}"), "saving managed.toml failed"),
@@ -37,31 +48,69 @@ impl Control {
         }
     }
 
-    /// Moves `unit` towards `want`. The caller has confirmed the unit.
-    pub async fn apply(&self, unit: &str, want: Props, reason: &str) {
-        let known = self.state.lock().managed.contains(unit);
+    async fn check(&self, name: &str) -> Check {
+        match self.sys.confirm_name(name).await {
+            Ok(Some(u)) => Check::Unit(u),
+            Ok(None) => {
+                debug!(unit = name, "not a confirmed app.slice unit, skipping");
+                Check::Gone
+            }
+            Err(e) if is_gone(&e) => Check::Gone,
+            Err(e) => {
+                debug!(unit = name, error = %e, "confirming the unit failed, skipping");
+                Check::Failed
+            }
+        }
+    }
+
+    /// A fresh confirmation of `name`. A unit that is gone is forgotten.
+    async fn confirmed(&self, name: &str) -> Option<ConfirmedUnit> {
+        match self.check(name).await {
+            Check::Unit(u) => Some(u),
+            Check::Gone => {
+                self.forget(name).await;
+                None
+            }
+            Check::Failed => None,
+        }
+    }
+
+    async fn forget(&self, name: &str) {
+        if self.state.lock().managed.forget(name) {
+            debug!(unit = name, "unit is gone, dropped");
+            self.persist().await;
+        }
+    }
+
+    /// Moves `unit` towards `want`.
+    pub async fn apply(&self, unit: &ConfirmedUnit, want: Props, reason: &str) {
+        let name = unit.name();
+        if !self.clear_leftover(unit).await {
+            return;
+        }
+        let known = self.state.lock().managed.contains(name);
         let orig = if known {
             None
         } else if want == Props::default() {
             return;
         } else {
-            match self.sys.read_props(unit).await {
+            match self.sys.read_props(name).await {
                 Ok(p) => Some(p),
                 Err(e) => {
-                    debug!(unit, error = %e, "can't read the unit's limits, leaving it alone");
+                    debug!(unit = name, error = %e, "can't read the unit's limits, leaving it alone");
                     return;
                 }
             }
         };
         let (before, changes) = {
             let mut s = self.state.lock();
-            let before = s.managed.entry(unit);
-            (before, s.managed.update(unit, orig, want, reason))
+            let before = s.managed.entry(name);
+            (before, s.managed.update(name, orig, want, reason))
         };
         if changes.is_empty() {
             return;
         }
-        let now = self.state.lock().managed.contains(unit);
+        let now = self.state.lock().managed.contains(name);
         if !known && now {
             self.persist().await;
         }
@@ -70,7 +119,7 @@ impl Control {
             Ok(()) => {
                 for c in &changes {
                     info!(
-                        unit,
+                        unit = name,
                         property = c.prop,
                         change = format!("{} -> {}", Val(c.old), Val(c.new)),
                         reason,
@@ -79,14 +128,12 @@ impl Control {
                 }
             }
             Err(e) if is_gone(&e) => {
-                self.state.lock().managed.forget(unit);
-                debug!(unit, "unit is gone, dropped");
-                self.persist().await;
+                self.forget(name).await;
                 return;
             }
             Err(e) => {
-                warn!(unit, error = %e, "SetUnitProperties failed, will retry");
-                self.state.lock().managed.rollback(unit, before, orig);
+                warn!(unit = name, error = %e, "SetUnitProperties failed, will retry");
+                self.state.lock().managed.rollback(name, before, orig);
                 return;
             }
         }
@@ -95,9 +142,9 @@ impl Control {
         }
     }
 
-    async fn apply_for(&self, unit: &Unit, focused: bool) {
-        let (want, reason) = want(&self.state.lock().config, &unit.app_id(), focused);
-        self.apply(unit.name(), want, reason).await;
+    fn want_for(&self, unit: &Unit) -> (Props, &'static str) {
+        let s = self.state.lock();
+        want(&s.config, &unit.app_id(), s.focused_unit == unit.name())
     }
 
     /// Handles a focus event. Returns the newly focused unit, or `None` when
@@ -115,9 +162,9 @@ impl Control {
         if self.state.lock().focused_unit == unit.name() {
             return None;
         }
-        match self.sys.confirm_pid(pid, &unit).await {
-            Ok(true) => {}
-            Ok(false) => {
+        let confirmed = match self.sys.confirm_pid(pid, &unit).await {
+            Ok(Some(u)) => u,
+            Ok(None) => {
                 debug!(
                     pid,
                     unit = unit.name(),
@@ -129,205 +176,217 @@ impl Control {
                 debug!(pid, error = %e, "confirming the unit failed, ignoring");
                 return None;
             }
-        }
+        };
         let prev = std::mem::replace(&mut self.state.lock().focused_unit, unit.name().to_owned());
         debug!(unit = unit.name(), class = ?ev.resource_class, "focus changed");
-        if let Some(prev) = unit_from_name(self.uid, &prev) {
-            self.apply_for(&prev, false).await;
+        if let Some(prev) = unit_from_name(self.uid, &prev)
+            && let Some(prev) = self.confirmed(prev.name()).await
+        {
+            let (want, reason) = self.want_for(prev.unit());
+            self.apply(&prev, want, reason).await;
         }
-        self.apply_for(&unit, true).await;
+        let (want, reason) = self.want_for(&unit);
+        self.apply(&confirmed, want, reason).await;
         Some(unit.name().to_owned())
-    }
-
-    async fn trusted(&self, name: &str, path: ObjectPath<'_>) -> bool {
-        match self.sys.resolve(path).await {
-            Ok(Some(u)) => u.name() == name,
-            Ok(None) => {
-                debug!(unit = name, "not a confirmed app.slice unit, skipping");
-                false
-            }
-            Err(e) => {
-                debug!(unit = name, error = %e, "confirming the unit failed, skipping");
-                false
-            }
-        }
     }
 
     /// Applies the rules to every existing `app.slice` unit, restoring the
     /// managed ones whose rule no longer applies, and drops managed units
-    /// that are gone.
+    /// that are gone. Pending crash leftovers are retried first.
     pub async fn sweep(&self) {
-        let units = match self.sys.list_app_units().await {
+        self.retry_leftovers().await;
+        let names = match self.sys.list_app_units().await {
             Ok(u) => u,
             Err(e) => {
                 warn!(error = %e, "listing units failed");
                 return;
             }
         };
-        for (name, path) in &units {
+        for name in &names {
             let Some(unit) = unit_from_name(self.uid, name) else {
                 continue;
             };
-            let (want, reason) = {
-                let s = self.state.lock();
-                want(&s.config, &unit.app_id(), s.focused_unit == *name)
-            };
-            let known = self.state.lock().managed.contains(name);
-            if !known && (want == Props::default() || !self.trusted(name, path.as_ref()).await) {
+            let (want, reason) = self.want_for(&unit);
+            if want == Props::default() && !self.state.lock().managed.contains(name) {
                 continue;
             }
-            self.apply(name, want, reason).await;
-        }
-        let names = self.state.lock().managed.names();
-        let mut dropped = false;
-        for name in names {
-            if units.iter().any(|(n, _)| *n == name) {
-                continue;
-            }
-            match self.sys.confirm_name(&name).await {
-                Ok(Some(unit)) => {
-                    let (want, reason) = {
-                        let s = self.state.lock();
-                        want(&s.config, &unit.app_id(), s.focused_unit == name)
-                    };
-                    self.apply(&name, want, reason).await;
-                }
-                Ok(None) => {}
-                Err(e) if is_gone(&e) => dropped |= self.release(&name).await,
-                Err(e) => debug!(unit = name, error = %e, "checking the managed unit failed"),
+            if let Some(unit) = self.confirmed(name).await {
+                self.apply(&unit, want, reason).await;
             }
         }
-        if dropped {
-            self.persist().await;
+        let managed = self.state.lock().managed.names();
+        for name in managed.iter().filter(|m| !names.contains(m)) {
+            if let Some(unit) = self.confirmed(name).await {
+                let (want, reason) = self.want_for(unit.unit());
+                self.apply(&unit, want, reason).await;
+            }
         }
     }
 
-    async fn on_new(&self, id: &str, path: ObjectPath<'_>) {
+    async fn on_new(&self, id: &str) {
         let Some(unit) = unit_from_name(self.uid, id) else {
             return;
         };
-        let (want, reason) = {
-            let s = self.state.lock();
-            want(&s.config, &unit.app_id(), s.focused_unit == id)
-        };
-        if want != Props::default() && self.trusted(id, path).await {
-            self.apply(id, want, reason).await;
+        let (want, reason) = self.want_for(&unit);
+        if want != Props::default()
+            && let Some(unit) = self.confirmed(id).await
+        {
+            self.apply(&unit, want, reason).await;
         }
     }
 
     async fn on_removed(&self, id: &str) {
         if self.release(id).await {
             debug!(unit = id, "managed unit removed");
-            self.persist().await;
         }
     }
 
-    /// Forgets a managed unit that is no longer loaded, after writing its
-    /// original values back: a unit with a unit file keeps focusd's runtime
-    /// drop-in past its unload, a transient one answers "gone". Returns true
-    /// when the unit left the set.
-    async fn release(&self, unit: &str) -> bool {
-        let Some(orig) = self.state.lock().managed.orig(unit) else {
+    /// Writes a managed unit's original values back, then forgets it. Returns
+    /// true when the unit left the set. A unit that can't be confirmed or
+    /// restored stays in the set with its originals.
+    async fn release(&self, name: &str) -> bool {
+        let Some(orig) = self.state.lock().managed.orig(name) else {
             return false;
         };
-        self.restore_one(unit, orig).await && self.state.lock().managed.forget(unit)
+        let Some(unit) = self.confirmed(name).await else {
+            return !self.state.lock().managed.contains(name);
+        };
+        if !self.restore_one(&unit, orig).await {
+            return false;
+        }
+        self.forget(name).await;
+        true
     }
 
     /// False when the restore failed and the unit may still hold focusd's values.
-    async fn restore_one(&self, unit: &str, orig: Props) -> bool {
+    async fn restore_one(&self, unit: &ConfirmedUnit, orig: Props) -> bool {
         match self.sys.set_props(unit, &orig.wire()).await {
-            Ok(()) => info!(unit, restored = %orig, "restored"),
-            Err(e) if is_gone(&e) => debug!(unit, "unit is gone, nothing to restore"),
+            Ok(()) => info!(unit = unit.name(), restored = %orig, "restored"),
+            Err(e) if is_gone(&e) => {
+                debug!(unit = unit.name(), "unit is gone, nothing to restore");
+            }
             Err(e) => {
-                warn!(unit, error = %e, "restoring failed");
+                warn!(unit = unit.name(), error = %e, "restoring failed");
                 return false;
             }
         }
         true
     }
 
+    /// Restores a pending crash leftover for this confirmed unit. False when
+    /// the restore failed: the unit must not be touched until it succeeds.
+    async fn clear_leftover(&self, unit: &ConfirmedUnit) -> bool {
+        let Some(orig) = self.state.lock().managed.leftover(unit.name()) else {
+            return true;
+        };
+        if !self.restore_one(unit, orig).await {
+            return false;
+        }
+        self.state.lock().managed.drop_leftover(unit.name());
+        self.persist().await;
+        true
+    }
+
+    async fn retry_leftovers(&self) {
+        let names = self.state.lock().managed.leftover_names();
+        for name in names {
+            match self.check(&name).await {
+                Check::Unit(unit) => {
+                    self.clear_leftover(&unit).await;
+                }
+                Check::Gone => self.forget(&name).await,
+                Check::Failed => {}
+            }
+        }
+    }
+
     /// Resets every managed unit to the values it had. Units that fail to
     /// restore stay in the set and in `managed.toml`.
     pub async fn restore_all(&self) {
-        let entries = self.state.lock().managed.originals();
-        for (unit, orig) in entries {
-            if self.restore_one(&unit, orig).await {
-                self.state.lock().managed.forget(&unit);
-            }
+        self.retry_leftovers().await;
+        let names = self.state.lock().managed.names();
+        for name in names {
+            self.release(&name).await;
         }
-        self.persist().await;
     }
 
-    /// After a crash `managed.toml` still lists the changed units: restore
-    /// the ones that exist, then delete the file.
+    /// After a crash `managed.toml` still lists the changed units. They stay
+    /// pending, out of the managed set, until each one is confirmed and
+    /// restored.
     pub async fn restore_leftovers(&self) {
         let Some(dir) = self.runtime_dir.clone() else {
             return;
         };
         let (path, uid) = (managed::file_path(&dir), self.uid);
-        let loaded = tokio::task::spawn_blocking(move || managed::load(&path, uid)).await;
-        let mut failed = Vec::new();
-        match loaded {
+        match tokio::task::spawn_blocking(move || managed::load(&path, uid)).await {
             Ok(Ok(Some(entries))) => {
+                let mut s = self.state.lock();
                 for (unit, orig) in entries {
-                    let ok = match self.sys.confirm_name(&unit).await {
-                        Ok(Some(_)) => self.restore_one(&unit, orig).await,
-                        Ok(None) => {
-                            debug!(unit, "leftover is not an app.slice unit, skipped");
-                            true
-                        }
-                        Err(e) if is_gone(&e) => true,
-                        Err(e) => {
-                            warn!(unit, error = %e, "leftover unit not available, keeping it");
-                            false
-                        }
-                    };
-                    if !ok {
-                        failed.push((unit, orig));
-                    }
+                    s.managed.add_leftover(&unit, orig);
                 }
             }
             Ok(Ok(None)) => return,
             Ok(Err(e)) => warn!(error = format!("{e:#}"), "ignoring invalid managed.toml"),
             Err(e) => warn!(error = %e, "reading managed.toml failed"),
         }
-        {
-            let mut s = self.state.lock();
-            for (unit, orig) in &failed {
-                s.managed.adopt(unit, *orig);
-            }
-        }
+        self.retry_leftovers().await;
         self.persist().await;
     }
 }
 
 /// Unit signals waiting for the worker, by unit name; the last signal for a
-/// name wins. `Some(path)` is a new unit, `None` a removed one.
-type Pending = Arc<Mutex<BTreeMap<String, Option<OwnedObjectPath>>>>;
+/// name wins. `true` is a new unit, `false` a removed one.
+#[derive(Default)]
+struct Inbox {
+    names: BTreeMap<String, bool>,
+    overflowed: bool,
+}
 
-/// More distinct names than this is a flood; the rest wait for the next sweep.
+/// More distinct names than this is a flood.
 const MAX_PENDING: usize = 4096;
+
+impl Inbox {
+    /// Keeps signals for `app.slice` unit names only. Past the limit a signal
+    /// is dropped and `overflowed` asks the worker for a full sweep.
+    fn push(&mut self, uid: u32, id: String, added: bool) {
+        if unit_from_name(uid, &id).is_none() {
+            return;
+        }
+        if self.names.len() >= MAX_PENDING && !self.names.contains_key(&id) {
+            if !self.overflowed {
+                warn!("unit signal flood, dropping signals and sweeping after this batch");
+            }
+            self.overflowed = true;
+            return;
+        }
+        self.names.insert(id, added);
+    }
+
+    fn take(&mut self) -> (BTreeMap<String, bool>, bool) {
+        (
+            std::mem::take(&mut self.names),
+            std::mem::take(&mut self.overflowed),
+        )
+    }
+}
+
+type Pending = Arc<Mutex<Inbox>>;
 
 /// Reads a signal stream without awaiting any D-Bus call, so zbus's socket
 /// reader is never blocked behind a full signal queue.
 async fn drain<S: Stream + Send + 'static>(
     stream: S,
+    uid: u32,
     pending: Pending,
     wake: Arc<Notify>,
-    pick: impl Fn(S::Item) -> Option<(String, Option<OwnedObjectPath>)> + Send,
+    pick: impl Fn(S::Item) -> Option<(String, bool)> + Send,
 ) {
     let mut stream = pin!(stream);
     while let Some(item) = next(&mut stream).await {
-        let Some((id, path)) = pick(item) else {
+        let Some((id, added)) = pick(item) else {
             continue;
         };
-        {
-            let mut p = pending.lock();
-            if p.len() >= MAX_PENDING && !p.contains_key(&id) {
-                continue;
-            }
-            p.insert(id, path);
-        }
+        pending.lock().push(uid, id, added);
         wake.notify_one();
     }
 }
@@ -354,13 +413,13 @@ pub async fn run_worker(
     };
     let pending = Pending::default();
     let wake = Arc::new(Notify::new());
+    let uid = ctl.uid;
     let readers = [
-        tokio::spawn(drain(added, pending.clone(), wake.clone(), |sig| {
-            let a = sig.args().ok()?;
-            Some((a.id().clone(), Some(a.unit().clone())))
+        tokio::spawn(drain(added, uid, pending.clone(), wake.clone(), |sig| {
+            Some((sig.args().ok()?.id().clone(), true))
         })),
-        tokio::spawn(drain(removed, pending.clone(), wake.clone(), |sig| {
-            Some((sig.args().ok()?.id().clone(), None))
+        tokio::spawn(drain(removed, uid, pending.clone(), wake.clone(), |sig| {
+            Some((sig.args().ok()?.id().clone(), false))
         })),
     ];
     ctl.sweep().await;
@@ -379,17 +438,69 @@ pub async fn run_worker(
             }
             () = reload.notified() => ctl.sweep().await,
             () = wake.notified() => {
-                let batch = std::mem::take(&mut *pending.lock());
-                for (id, path) in batch {
-                    match path {
-                        Some(path) => ctl.on_new(&id, path.as_ref()).await,
-                        None => ctl.on_removed(&id).await,
+                let (batch, overflowed) = pending.lock().take();
+                for (id, added) in batch {
+                    if added {
+                        ctl.on_new(&id).await;
+                    } else {
+                        ctl.on_removed(&id).await;
                     }
+                }
+                if overflowed {
+                    ctl.sweep().await;
                 }
             }
         }
     }
     for r in &readers {
         r.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inbox_keeps_only_app_slice_unit_names() {
+        let mut i = Inbox::default();
+        for id in ["home.mount", "x.timer", "a/b.scope", "", "dev-sda1.device"] {
+            i.push(1000, id.to_owned(), true);
+        }
+        assert!(i.names.is_empty());
+        i.push(1000, "app-a.scope".to_owned(), true);
+        i.push(1000, "app-a.scope".to_owned(), false);
+        let (names, overflowed) = i.take();
+        assert_eq!(names.len(), 1);
+        assert_eq!(names.get("app-a.scope"), Some(&false));
+        assert!(!overflowed);
+    }
+
+    #[test]
+    fn junk_signals_do_not_take_slots() {
+        let mut i = Inbox::default();
+        for n in 0..MAX_PENDING + 10 {
+            i.push(1000, format!("tmp-{n}.mount"), true);
+        }
+        assert!(i.names.is_empty());
+        assert!(!i.overflowed);
+    }
+
+    #[test]
+    fn overflow_sets_the_flag_once_and_take_clears_it() {
+        let mut i = Inbox::default();
+        for n in 0..MAX_PENDING {
+            i.push(1000, format!("app-{n}.scope"), true);
+        }
+        assert!(!i.overflowed);
+        i.push(1000, "app-extra.scope".to_owned(), true);
+        assert!(i.overflowed);
+        i.push(1000, "app-0.scope".to_owned(), false);
+        let (names, overflowed) = i.take();
+        assert_eq!(names.len(), MAX_PENDING);
+        assert_eq!(names.get("app-0.scope"), Some(&false));
+        assert!(!names.contains_key("app-extra.scope"));
+        assert!(overflowed);
+        assert!(!i.take().1);
     }
 }

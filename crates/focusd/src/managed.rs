@@ -129,6 +129,9 @@ pub struct Entry {
 #[derive(Debug, Default)]
 pub struct Managed {
     map: BTreeMap<String, Entry>,
+    /// Crash leftovers whose unit isn't confirmed yet. They are not managed:
+    /// nothing is written to them until a confirmation succeeds.
+    leftovers: BTreeMap<String, Props>,
 }
 
 impl Managed {
@@ -176,7 +179,8 @@ impl Managed {
 
     /// Drops a unit without restoring it (it's gone).
     pub fn forget(&mut self, unit: &str) -> bool {
-        self.map.remove(unit).is_some()
+        let leftover = self.leftovers.remove(unit).is_some();
+        self.map.remove(unit).is_some() || leftover
     }
 
     #[must_use]
@@ -214,16 +218,31 @@ impl Managed {
         }
     }
 
-    /// Tracks a unit left over from a crash: it may still hold focusd's values.
-    pub fn adopt(&mut self, unit: &str, orig: Props) {
-        self.map.insert(
-            unit.to_owned(),
-            Entry {
-                orig,
-                cur: None,
-                reason: "leftover".to_owned(),
-            },
-        );
+    /// Notes a unit left over from a crash: it may still hold focusd's values.
+    pub fn add_leftover(&mut self, unit: &str, orig: Props) {
+        self.leftovers.insert(unit.to_owned(), orig);
+    }
+
+    #[must_use]
+    pub fn leftover(&self, unit: &str) -> Option<Props> {
+        self.leftovers.get(unit).copied()
+    }
+
+    pub fn drop_leftover(&mut self, unit: &str) {
+        self.leftovers.remove(unit);
+    }
+
+    #[must_use]
+    pub fn leftover_names(&self) -> Vec<String> {
+        self.leftovers.keys().cloned().collect()
+    }
+
+    /// What `managed.toml` holds: the managed units and the pending leftovers.
+    #[must_use]
+    pub fn saved(&self) -> Vec<(String, Props)> {
+        let mut all = self.leftovers.clone();
+        all.extend(self.map.iter().map(|(k, e)| (k.clone(), e.orig)));
+        all.into_iter().collect()
     }
 
     #[must_use]
@@ -477,16 +496,34 @@ mod tests {
     }
 
     #[test]
-    fn adopted_leftover_is_tracked_and_restored_by_the_next_update() {
+    fn leftovers_are_saved_but_not_managed() {
         let mut m = Managed::default();
-        let orig = Props::default();
-        m.adopt("app-a.scope", orig);
-        assert_eq!(m.originals(), vec![("app-a.scope".into(), orig)]);
-        assert_eq!(m.orig("app-a.scope"), Some(orig));
-        let c = m.update("app-a.scope", None, Props::default(), "");
-        assert_eq!(c.len(), 2);
-        assert!(c.iter().all(|c| c.new.is_none()));
+        let orig = Props {
+            weight: Some(50),
+            quota: None,
+        };
+        m.add_leftover("app-a.scope", orig);
+        m.update("app-b.scope", Some(Props::default()), W400, "focus");
         assert!(!m.contains("app-a.scope"));
+        assert_eq!(m.orig("app-a.scope"), None);
+        assert_eq!(
+            m.originals(),
+            vec![("app-b.scope".into(), Props::default())]
+        );
+        assert_eq!(
+            m.saved(),
+            vec![
+                ("app-a.scope".into(), orig),
+                ("app-b.scope".into(), Props::default())
+            ]
+        );
+        assert_eq!(m.leftover("app-a.scope"), Some(orig));
+        assert_eq!(m.leftover_names(), vec!["app-a.scope".to_owned()]);
+        m.drop_leftover("app-a.scope");
+        assert_eq!(m.saved().len(), 1);
+        m.add_leftover("app-c.scope", orig);
+        assert!(m.forget("app-c.scope"));
+        assert_eq!(m.leftover("app-c.scope"), None);
     }
 
     #[test]
