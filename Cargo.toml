@@ -14,6 +14,11 @@ focus-core = { path = "crates/focus-core" }
 proptest = "1"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+anyhow = "1"
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "signal", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "ansi"] }
+zbus = { version = "=6.5.0", default-features = false, features = ["tokio", "proxy", "service", "tracing"] }
 toml = "0.9"
 
 [workspace.lints.rust]
