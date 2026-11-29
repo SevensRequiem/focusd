@@ -1,4 +1,4 @@
-#![cfg_attr(test, allow(clippy::unwrap_used, reason = "tests may unwrap"))]
+#![cfg_attr(test, expect(clippy::unwrap_used, reason = "tests may unwrap"))]
 
 mod cgroup;
 mod rules;

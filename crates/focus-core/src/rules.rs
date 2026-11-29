@@ -190,6 +190,7 @@ fn config_path_from(xdg: Option<OsString>, home: Option<OsString>) -> Option<Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::DirBuilderExt;
 
     const SAMPLE: &str = r#"
 [focus]
@@ -275,6 +276,30 @@ quota_percent = 200
     }
 
     #[test]
+    fn weight_boundaries() {
+        let fields = [
+            "[focus]\nweight",
+            "[[rule]]\napp = \"a\"\nweight",
+            "[[rule]]\napp = \"a\"\nbackground_weight",
+            "[[rule]]\napp = \"a\"\nalways_weight",
+            "[[rule]]\napp = \"a\"\nquota_percent",
+        ];
+        for f in fields {
+            let max = if f.ends_with("quota_percent") {
+                400
+            } else {
+                10_000
+            };
+            for v in [1_u64, max] {
+                assert!(Config::parse(&format!("{f} = {v}"), 4).is_ok(), "{f} {v}");
+            }
+            for v in [0_u64, max + 1, u64::from(u32::MAX), u64::from(u32::MAX) + 1] {
+                assert!(Config::parse(&format!("{f} = {v}"), 4).is_err(), "{f} {v}");
+            }
+        }
+    }
+
+    #[test]
     fn quota_bound_scales_with_cpus() {
         let t = "[[rule]]\napp = \"a\"\nquota_percent = 400";
         assert!(Config::parse(t, 4).is_ok());
@@ -284,13 +309,19 @@ quota_percent = 200
     #[test]
     fn load_limits() {
         let dir = std::env::temp_dir().join(format!("focus-core-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let big = dir.join("big.toml");
         std::fs::write(&big, "#".repeat(70_000)).unwrap();
         assert!(matches!(load_config(&big, 4), Err(ConfigError::TooLarge)));
         let ok = dir.join("ok.toml");
         std::fs::write(&ok, SAMPLE).unwrap();
         assert_eq!(load_config(&ok, 24).unwrap().rules.len(), 4);
+        let at_cap = dir.join("at_cap.toml");
+        std::fs::write(&at_cap, "#".repeat(65_536)).unwrap();
+        assert!(load_config(&at_cap, 4).is_ok());
+        let over = dir.join("over.toml");
+        std::fs::write(&over, "#".repeat(65_537)).unwrap();
+        assert!(matches!(load_config(&over, 4), Err(ConfigError::TooLarge)));
         assert!(
             load_config(&dir.join("missing.toml"), 4)
                 .unwrap()

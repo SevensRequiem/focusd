@@ -7,29 +7,52 @@ use std::{fs, io, os::unix::fs::MetadataExt};
 
 const NAME_MAX: usize = 255;
 
-/// A systemd unit that passed the `app.slice` trust check.
+/// A unit found under the `app.slice` cgroup path. The name alone is not
+/// trusted: systemd resolves it across every unit of the user manager, so
+/// before any property change the unit's `ControlGroup` must equal
+/// [`Unit::cgroup`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Unit(String);
+pub struct Unit {
+    name: String,
+    cgroup: String,
+}
 
 impl Unit {
     #[must_use]
     pub fn name(&self) -> &str {
-        &self.0
+        &self.name
     }
 
-    /// `app-org.kde.konsole-4552.scope` gives `org.kde.konsole`.
+    /// The validated cgroup path of the unit, from the cgroup root, without
+    /// any sub-cgroups the app made inside it.
+    #[must_use]
+    pub fn cgroup(&self) -> &str {
+        &self.cgroup
+    }
+
+    /// `app-org.kde.konsole-4552.scope` gives `org.kde.konsole`. The XDG scheme
+    /// is `app[-<launcher>]-<id>-<random>`, so with a random part the last
+    /// `-` field is the id and a launcher such as `flatpak` is dropped.
     #[must_use]
     pub fn app_id(&self) -> String {
-        let name = self.0.as_str();
-        let name = name.strip_prefix("app-").unwrap_or(name);
-        let stem = if let Some(s) = name.strip_suffix(".service") {
-            s.rsplit_once('@').map_or(s, |(id, _)| id)
+        let name = self.name.as_str();
+        let (name, is_app) = name
+            .strip_prefix("app-")
+            .map_or((name, false), |n| (n, true));
+        let (stem, has_random) = if let Some(s) = name.strip_suffix(".service") {
+            s.rsplit_once('@').map_or((s, false), |(id, _)| (id, true))
         } else {
             let s = name.strip_suffix(".scope").unwrap_or(name);
             match s.rsplit_once('-') {
-                Some((id, pid)) if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) => id,
-                _ => s,
+                Some((id, pid)) if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) => {
+                    (id, true)
+                }
+                _ => (s, false),
             }
+        };
+        let stem = match stem.rsplit_once('-') {
+            Some((_, id)) if is_app && has_random && !id.is_empty() => id,
+            _ => stem,
         };
         unescape(stem)
     }
@@ -66,11 +89,12 @@ fn valid_component(c: &str) -> bool {
 
 /// Parses the contents of `/proc/<pid>/cgroup`. Accepts only a unit under
 /// `user.slice/user-<uid>.slice/user@<uid>.service/app.slice/`, optionally
-/// inside nested `.slice` components.
+/// inside nested `.slice` components. Sub-cgroups below the unit are allowed
+/// (apps create them in their delegated subtree) and resolve to the unit.
 #[must_use]
 pub fn parse_cgroup(contents: &str, uid: u32) -> Option<Unit> {
     let path = contents
-        .lines()
+        .split('\n')
         .find_map(|l| l.strip_prefix("0::"))?
         .strip_prefix('/')?;
     let mut parts = path.split('/');
@@ -82,11 +106,20 @@ pub fn parse_cgroup(contents: &str, uid: u32) -> Option<Unit> {
         return None;
     }
     let rest: Vec<&str> = parts.collect();
-    let (unit, slices) = rest.split_last()?;
-    let ok = rest.iter().all(|c| valid_component(c))
-        && slices.iter().all(|s| s.ends_with(".slice"))
-        && (unit.ends_with(".service") || unit.ends_with(".scope"));
-    ok.then(|| Unit((*unit).to_owned()))
+    let slices = rest.iter().take_while(|c| c.ends_with(".slice")).count();
+    let unit = rest.get(slices)?;
+    let ok = rest[..=slices].iter().all(|c| valid_component(c))
+        && (unit.ends_with(".service") || unit.ends_with(".scope"))
+        && rest[slices + 1..]
+            .iter()
+            .all(|c| !matches!(*c, "" | "." | ".."));
+    ok.then(|| Unit {
+        name: (*unit).to_owned(),
+        cgroup: format!(
+            "/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{}",
+            rest[..=slices].join("/")
+        ),
+    })
 }
 
 /// Reads `/proc/<pid>/cgroup`. A vanished process or unreadable file is `None`.
@@ -109,6 +142,13 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    fn unit_named(name: &str) -> Unit {
+        Unit {
+            name: name.to_owned(),
+            cgroup: String::new(),
+        }
+    }
+
     const BASE: &str = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/";
 
     #[test]
@@ -124,8 +164,21 @@ mod tests {
             ),
             ("app-x.slice/app-x-1.scope", Some("app-x-1.scope")),
             ("app-x.slice/sub/app-x-1.scope", None),
-            ("app-x.service/inner", None),
-            ("app-x.service/inner.scope", None),
+            ("app-x.service/inner", Some("app-x.service")),
+            ("app-x.service/inner.scope", Some("app-x.service")),
+            (
+                "app-org.kde.konsole-4552.scope/main.scope",
+                Some("app-org.kde.konsole-4552.scope"),
+            ),
+            (
+                "app-org.kde.konsole-4552.scope/tab(2076700).scope",
+                Some("app-org.kde.konsole-4552.scope"),
+            ),
+            ("app-x.scope/a//b", None),
+            ("app-x.scope/..", None),
+            ("app-x.scope\r", None),
+            ("x.slice/pipewire.service\r", None),
+            ("app-x.slice", None),
             ("foo.slice", None),
             ("..", None),
             (".scope", None),
@@ -160,6 +213,16 @@ mod tests {
     }
 
     #[test]
+    fn parse_keeps_full_path() {
+        let c = format!("{BASE}app-x.slice/app-x-1.scope/sub.scope\n");
+        let u = parse_cgroup(&c, 1000).unwrap();
+        assert_eq!(
+            u.cgroup(),
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/app-x.slice/app-x-1.scope"
+        );
+    }
+
+    #[test]
     fn parse_finds_line_among_others() {
         let c = format!("1:cpu:/foo\n{BASE}app-a-1.scope\n");
         assert!(parse_cgroup(&c, 1000).is_some());
@@ -177,6 +240,16 @@ mod tests {
             ("app-my\\x2dapp-12.scope", "my-app"),
             ("app-my\\x2dapp@abc.service", "my-app"),
             ("app-foo-bar.scope", "foo-bar"),
+            (
+                "app-flatpak-org.mozilla.firefox-1234.scope",
+                "org.mozilla.firefox",
+            ),
+            (
+                "app-gnome-org.gnome.Nautilus-99.scope",
+                "org.gnome.Nautilus",
+            ),
+            ("app-flatpak-my\\x2dapp-1.scope", "my-app"),
+            ("app-flatpak-org.x@ab.service", "org.x"),
             ("app-foo-1.5.scope", "foo-1.5"),
             ("dbus-:1.2-org.x@0.service", "dbus-:1.2-org.x"),
             ("app-bad\\xzz-1.scope", "bad\\xzz"),
@@ -184,18 +257,28 @@ mod tests {
             ("app-x\\x2b+-1.scope", "x++"),
         ];
         for (unit, want) in cases {
-            assert_eq!(Unit(unit.to_owned()).app_id(), want, "{unit}");
+            assert_eq!(unit_named(unit).app_id(), want, "{unit}");
         }
     }
 
     proptest! {
         #[test]
-        fn never_panics_and_only_accepts_app_units(s in "\\PC{0,200}", uid in any::<u32>()) {
-            if let Some(u) = parse_cgroup(&s, uid) {
-                let prefix = format!("0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/");
-                prop_assert!(s.contains(&prefix));
-                prop_assert!(u.name().ends_with(".service") || u.name().ends_with(".scope"));
-                prop_assert!(!u.name().contains('/') && !u.name().starts_with('.'));
+        fn never_panics_and_only_accepts_app_units(
+            suffix in "[a-z0-9.()/ \\\\\r\t@:_-]{0,60}",
+            tail in "\\PC{0,60}",
+            uid in any::<u32>(),
+        ) {
+            let prefix = format!("0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/");
+            for s in [format!("{prefix}{suffix}\n"), format!("{prefix}{suffix}"), tail] {
+                if let Some(u) = parse_cgroup(&s, uid) {
+                    prop_assert!(s.contains(&prefix));
+                    let name = u.name();
+                    prop_assert!(name.ends_with(".service") || name.ends_with(".scope"));
+                    prop_assert!(valid_component(name));
+                    prop_assert!(!u.cgroup().contains(['\r', '\n']));
+                    prop_assert!(u.cgroup().ends_with(name));
+                    prop_assert!(u.cgroup().starts_with(&prefix[3..prefix.len() - 1]));
+                }
             }
         }
 
@@ -210,7 +293,7 @@ mod tests {
 
         #[test]
         fn app_id_never_panics(s in "\\PC{0,100}") {
-            let _ = Unit(s).app_id();
+            let _ = unit_named(&s).app_id();
         }
     }
 }
