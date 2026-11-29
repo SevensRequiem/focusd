@@ -17,7 +17,9 @@ use crate::systemd::{ConfirmedUnit, Systemd, is_gone};
 /// What the manager says about a unit name right now.
 enum Check {
     Unit(ConfirmedUnit),
-    /// No such unit, or not under `app.slice`: nothing of ours to write to.
+    /// Not found, not under `app.slice`, or a transient unit that has ended:
+    /// nothing of ours to write to. A stopped unit with a unit file is not
+    /// gone, it keeps its runtime drop-in.
     Gone,
     /// The manager couldn't tell. Nothing is written, the record stays.
     Failed,

@@ -27,6 +27,7 @@ type UnitRow = (
     default_path = "/org/freedesktop/systemd1"
 )]
 pub trait Manager {
+    fn load_unit(&self, name: &str) -> zbus::Result<OwnedObjectPath>;
     fn get_unit(&self, name: &str) -> zbus::Result<OwnedObjectPath>;
     #[zbus(name = "GetUnitByPID")]
     fn get_unit_by_pid(&self, pid: u32) -> zbus::Result<OwnedObjectPath>;
@@ -55,6 +56,9 @@ pub trait Manager {
 trait SysUnit {
     #[zbus(property)]
     fn id(&self) -> zbus::Result<String>;
+    fn load_state(&self) -> zbus::Result<String>;
+    fn active_state(&self) -> zbus::Result<String>;
+    fn transient(&self) -> zbus::Result<bool>;
 }
 
 #[proxy(
@@ -64,6 +68,8 @@ trait SysUnit {
 trait Scope {
     #[zbus(property)]
     fn control_group(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn slice(&self) -> zbus::Result<String>;
     #[zbus(property, name = "CPUWeight")]
     fn cpu_weight(&self) -> zbus::Result<u64>;
     #[zbus(property, name = "CPUQuotaPerSecUSec")]
@@ -77,6 +83,8 @@ trait Scope {
 trait Service {
     #[zbus(property)]
     fn control_group(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn slice(&self) -> zbus::Result<String>;
     #[zbus(property, name = "CPUWeight")]
     fn cpu_weight(&self) -> zbus::Result<u64>;
     #[zbus(property, name = "CPUQuotaPerSecUSec")]
@@ -110,8 +118,8 @@ macro_rules! read {
     }};
 }
 
-/// A unit the manager reported with `Id` equal to its name and a cgroup under
-/// the user's `app.slice`. Only [`Systemd`] builds one (the field is private)
+/// A loaded unit the manager reported with `Id` equal to its name, placed
+/// under the user's `app.slice` by its cgroup or, when stopped, its `Slice`. Only [`Systemd`] builds one (the field is private)
 /// and `set_props` takes one, so no write reaches an unconfirmed unit.
 ///
 /// ```compile_fail,E0423
@@ -140,6 +148,39 @@ pub struct Systemd {
     conn: Connection,
     mgr: ManagerProxy<'static>,
     uid: u32,
+}
+
+fn place(
+    uid: u32,
+    id: &str,
+    load: &str,
+    active: &str,
+    transient: bool,
+    cgroup: &str,
+    slice: &str,
+) -> Option<Unit> {
+    if load != "loaded" {
+        return None;
+    }
+    let unit = if cgroup.is_empty() {
+        if transient && matches!(active, "inactive" | "failed") {
+            return None;
+        }
+        let dir = if slice == "app.slice" {
+            String::new()
+        } else if slice.starts_with("app-") {
+            format!("{slice}/")
+        } else {
+            return None;
+        };
+        parse_cgroup(
+            &format!("0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{dir}{id}\n"),
+            uid,
+        )
+    } else {
+        parse_cgroup(&format!("0::{cgroup}\n"), uid)
+    };
+    unit.filter(|u| u.name() == id)
 }
 
 /// True when the unit or its object is already gone.
@@ -177,18 +218,27 @@ impl Systemd {
         &self.mgr
     }
 
-    /// Reads a unit object's `Id` and `ControlGroup` and returns the unit only
-    /// if the cgroup is under the user's `app.slice` and ends in that `Id`.
+    /// Reads a unit object and returns it only if it is loaded, its `Id` is
+    /// the name and it sits under the user's `app.slice`. A running unit is
+    /// placed by its cgroup. One with no cgroup (stopped but loaded) is
+    /// placed by its `Slice`, so a unit file's runtime drop-in can still be
+    /// restored. A transient unit that is no longer active has nothing left.
     async fn resolve(&self, path: ObjectPath<'_>) -> zbus::Result<Option<ConfirmedUnit>> {
-        let id = read!(SysUnitProxy, &self.conn, &path, id);
-        let cg = match kind(&id) {
-            Some(Kind::Scope) => read!(ScopeProxy, &self.conn, &path, control_group),
-            Some(Kind::Service) => read!(ServiceProxy, &self.conn, &path, control_group),
+        let (id, load, active, transient) = read!(
+            SysUnitProxy,
+            &self.conn,
+            &path,
+            id,
+            load_state,
+            active_state,
+            transient
+        );
+        let (cg, slice) = match kind(&id) {
+            Some(Kind::Scope) => read!(ScopeProxy, &self.conn, &path, control_group, slice),
+            Some(Kind::Service) => read!(ServiceProxy, &self.conn, &path, control_group, slice),
             None => return Ok(None),
         };
-        Ok(parse_cgroup(&format!("0::{cg}\n"), self.uid)
-            .filter(|u| u.name() == id)
-            .map(ConfirmedUnit))
+        Ok(place(self.uid, &id, &load, &active, transient, &cg, &slice).map(ConfirmedUnit))
     }
 
     /// The manager's unit for `pid`, if it is exactly `parsed` and confirmed.
@@ -207,12 +257,13 @@ impl Systemd {
             .filter(|u| u.unit() == parsed))
     }
 
-    /// The unit named `name`, if the manager has it under `app.slice`.
+    /// The unit named `name`, if the manager has it under `app.slice`. The
+    /// manager loads a unit that has a unit file but isn't in memory.
     ///
     /// # Errors
     /// Any `D-Bus` failure, `NoSuchUnit` included.
     pub async fn confirm_name(&self, name: &str) -> zbus::Result<Option<ConfirmedUnit>> {
-        let path = self.mgr.get_unit(name).await?;
+        let path = self.mgr.load_unit(name).await?;
         Ok(self
             .resolve(path.as_ref())
             .await?
@@ -266,5 +317,96 @@ impl Systemd {
         self.mgr
             .set_unit_properties(unit.name(), true, &props)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::place;
+
+    const CG: &str = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-a.service";
+
+    fn name(
+        id: &str,
+        load: &str,
+        active: &str,
+        transient: bool,
+        cg: &str,
+        slice: &str,
+    ) -> Option<String> {
+        place(1000, id, load, active, transient, cg, slice).map(|u| u.name().to_owned())
+    }
+
+    #[test]
+    fn running_unit_is_placed_by_cgroup() {
+        assert_eq!(
+            name("app-a.service", "loaded", "active", false, CG, "app.slice").as_deref(),
+            Some("app-a.service")
+        );
+        assert_eq!(
+            name("app-b.service", "loaded", "active", false, CG, "app.slice"),
+            None
+        );
+        let other = "/user.slice/user-1000.slice/user@1000.service/session.slice/app-a.service";
+        assert_eq!(
+            name(
+                "app-a.service",
+                "loaded",
+                "active",
+                false,
+                other,
+                "app.slice"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn stopped_unit_with_a_unit_file_is_still_confirmed_by_slice() {
+        for active in ["inactive", "failed"] {
+            for slice in ["app.slice", "app-x.slice"] {
+                assert_eq!(
+                    name("app-a.service", "loaded", active, false, "", slice).as_deref(),
+                    Some("app-a.service")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stopped_unit_outside_app_slice_is_refused() {
+        for slice in [
+            "session.slice",
+            "system.slice",
+            "",
+            "../app.slice",
+            "app.scope",
+        ] {
+            assert_eq!(
+                name("app-a.service", "loaded", "inactive", false, "", slice),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn dead_transient_and_unknown_units_have_nothing_to_restore() {
+        for active in ["inactive", "failed"] {
+            assert_eq!(
+                name("app-a.scope", "loaded", active, true, "", "app.slice"),
+                None
+            );
+        }
+        assert_eq!(
+            name(
+                "app-a.service",
+                "not-found",
+                "inactive",
+                false,
+                "",
+                "app.slice"
+            ),
+            None
+        );
     }
 }
