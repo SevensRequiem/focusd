@@ -10,5 +10,6 @@
 !/crates/
 !/kwin/
 !/systemd/
+!/desktop/
 *.md
 target/

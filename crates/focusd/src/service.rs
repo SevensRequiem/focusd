@@ -77,7 +77,7 @@ pub fn want(config: &Config, app_id: &str, focused: bool) -> (Props, &'static st
                 "focus",
             )
         } else {
-            (Props::default(), "")
+            (Props::default(), "unfocused")
         };
     };
     let quota = rule.quota_percent.map(|p| u64::from(p) * 10_000);
@@ -214,7 +214,10 @@ mod tests {
             want(&c, "org.kde.dolphin", true),
             (w(Some(400), None), "focus")
         );
-        assert_eq!(want(&c, "org.kde.dolphin", false), (Props::default(), ""));
+        assert_eq!(
+            want(&c, "org.kde.dolphin", false),
+            (Props::default(), "unfocused")
+        );
     }
 
     #[test]
