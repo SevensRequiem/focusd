@@ -1,15 +1,20 @@
+use std::future::poll_fn;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 
-use focus_core::{Config, Unit, load_config, unit_for_pid};
+use focus_core::{Config, load_config};
 use parking_lot::Mutex;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tracing::{debug, info, warn};
+use zbus::export::futures_core::Stream;
 use zbus::fdo::{self, DBusProxy};
 use zbus::message::Header;
 use zbus::names::BusName;
 use zbus::object_server::SignalEmitter;
 use zbus::{Connection, interface};
+
+use crate::managed::{Managed, Props};
 
 pub const NAME: &str = "moe.requiem.Focusd";
 pub const PATH: &str = "/moe/requiem/Focusd";
@@ -25,11 +30,16 @@ pub struct FocusEvent {
 pub struct Shared {
     pub config: Config,
     pub focused_unit: String,
+    pub managed: Managed,
 }
 
 pub type SharedState = Arc<Mutex<Shared>>;
 
 const MAX_CLASS_CHARS: usize = 255;
+
+pub async fn next<S: Stream>(s: &mut Pin<&mut S>) -> Option<S::Item> {
+    poll_fn(|cx| s.as_mut().poll_next(cx)).await
+}
 
 /// The class is set by the window's client: drop control characters and cap
 /// the length before it reaches a log line.
@@ -53,28 +63,43 @@ pub fn valid_pid(pid: i32) -> Option<u32> {
     u32::try_from(pid).ok().filter(|p| *p > 0)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct Plan {
-    pub unit: String,
-    pub app_id: String,
-    pub rule: Option<String>,
-    pub weight: u32,
-}
-
+/// What an app should be set to and why. `Props::default()` means "leave it at
+/// its original values", and a unit focusd never changed is then not touched.
 #[must_use]
-pub fn plan(config: &Config, unit: &Unit) -> Plan {
-    let app_id = unit.app_id();
-    Plan {
-        unit: unit.name().to_owned(),
-        rule: config.rule_for(&app_id).map(|r| r.app.clone()),
-        weight: config.weight_for(&app_id, true),
-        app_id,
-    }
+pub fn want(config: &Config, app_id: &str, focused: bool) -> (Props, &'static str) {
+    let Some(rule) = config.rule_for(app_id) else {
+        return if focused {
+            (
+                Props {
+                    weight: Some(config.weight_for(app_id, true)),
+                    quota: None,
+                },
+                "focus",
+            )
+        } else {
+            (Props::default(), "")
+        };
+    };
+    let quota = rule.quota_percent.map(|p| u64::from(p) * 10_000);
+    let (weight, reason) = if let Some(w) = rule.always_weight {
+        (Some(w), "always")
+    } else if focused && !rule.never_boost {
+        (Some(config.weight_for(app_id, true)), "focus")
+    } else {
+        (rule.background_weight, "background")
+    };
+    let reason = if weight.is_none() && quota.is_some() {
+        "quota"
+    } else {
+        reason
+    };
+    (Props { weight, quota }, reason)
 }
 
 pub struct Focusd {
     pub state: SharedState,
     pub events: watch::Sender<Option<FocusEvent>>,
+    pub reload: Arc<Notify>,
     pub rules_path: Option<PathBuf>,
     pub ncpus: u32,
 }
@@ -122,6 +147,7 @@ impl Focusd {
             Ok(cfg) => {
                 self.state.lock().config = cfg;
                 info!(path = %path.display(), "rules reloaded");
+                self.reload.notify_one();
                 Ok(())
             }
             Err(e) => {
@@ -132,54 +158,25 @@ impl Focusd {
     }
 
     fn status(&self) -> (String, Vec<(String, u32, String)>) {
-        (self.state.lock().focused_unit.clone(), Vec::new())
+        let s = self.state.lock();
+        (s.focused_unit.clone(), s.managed.status())
     }
 
     #[zbus(signal)]
-    async fn focus_changed(emitter: &SignalEmitter<'_>, unit: &str) -> zbus::Result<()>;
-}
-
-/// Handles only the newest event: while one is being handled, newer ones
-/// overwrite the watch value, so the older ones are never seen.
-pub async fn run_worker(
-    mut events: watch::Receiver<Option<FocusEvent>>,
-    state: SharedState,
-    emitter: SignalEmitter<'static>,
-    uid: u32,
-) {
-    while events.changed().await.is_ok() {
-        let Some(ev) = events.borrow_and_update().clone() else {
-            continue;
-        };
-        let pid = ev.pid;
-        let unit = tokio::task::spawn_blocking(move || unit_for_pid(pid, uid))
-            .await
-            .ok()
-            .flatten();
-        let Some(unit) = unit else {
-            debug!(pid = ev.pid, "pid is not in an app.slice unit, ignoring");
-            continue;
-        };
-        let p = plan(&state.lock().config, &unit);
-        info!(
-            unit = %p.unit,
-            app_id = ?p.app_id,
-            class = ?ev.resource_class,
-            rule = ?p.rule,
-            would_set = p.weight,
-            "focus changed"
-        );
-        state.lock().focused_unit.clone_from(&p.unit);
-        if let Err(e) = Focusd::focus_changed(&emitter, &p.unit).await {
-            warn!(error = %e, "emitting FocusChanged failed");
-        }
-    }
+    pub async fn focus_changed(emitter: &SignalEmitter<'_>, unit: &str) -> zbus::Result<()>;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use focus_core::parse_cgroup;
+
+    fn cfg(rules: &str) -> Config {
+        Config::parse(rules, 8).unwrap()
+    }
+
+    fn w(weight: Option<u32>, quota: Option<u64>) -> Props {
+        Props { weight, quota }
+    }
 
     #[test]
     fn caller_must_be_current_kwin_owner() {
@@ -204,22 +201,60 @@ mod tests {
         assert_eq!(valid_pid(i32::MIN), None);
     }
 
-    #[test]
-    fn plan_uses_matching_rule() {
-        let cfg = Config::parse(
-            "[focus]\nweight = 400\n[[rule]]\napp = \"org.kde.konsole\"\nnever_boost = true\n",
-            8,
-        )
-        .unwrap();
-        let cg = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.kde.konsole-4552.scope\n";
-        let konsole = parse_cgroup(cg, 1000).unwrap();
-        let p = plan(&cfg, &konsole);
-        assert_eq!(p.app_id, "org.kde.konsole");
-        assert_eq!(p.rule.as_deref(), Some("org.kde.konsole"));
-        assert_eq!(p.weight, 100);
+    const RULES: &str = "[focus]\nweight = 400\n\
+        [[rule]]\napp = \"org.kde.konsole\"\nnever_boost = true\n\
+        [[rule]]\napp = \"org.mozilla.firefox\"\nbackground_weight = 50\n\
+        [[rule]]\napp = \"com.valvesoftware.Steam\"\nalways_weight = 1000\nquota_percent = 200\n\
+        [[rule]]\napp = \"org.kde.ark\"\nweight = 800\nquota_percent = 50\n";
 
-        let other = parse_cgroup(&cg.replace("konsole", "dolphin"), 1000).unwrap();
-        let p = plan(&cfg, &other);
-        assert_eq!((p.rule, p.weight), (None, 400));
+    #[test]
+    fn unruled_app_is_boosted_only_while_focused() {
+        let c = cfg(RULES);
+        assert_eq!(
+            want(&c, "org.kde.dolphin", true),
+            (w(Some(400), None), "focus")
+        );
+        assert_eq!(want(&c, "org.kde.dolphin", false), (Props::default(), ""));
+    }
+
+    #[test]
+    fn never_boost_stays_at_background() {
+        let c = cfg(RULES);
+        assert_eq!(want(&c, "org.kde.konsole", true).0, Props::default());
+        assert_eq!(want(&c, "org.kde.konsole", false).0, Props::default());
+    }
+
+    #[test]
+    fn background_weight_applies_while_unfocused() {
+        let c = cfg(RULES);
+        assert_eq!(
+            want(&c, "org.mozilla.firefox", false),
+            (w(Some(50), None), "background")
+        );
+        assert_eq!(want(&c, "org.mozilla.firefox", true).0, w(Some(400), None));
+    }
+
+    #[test]
+    fn always_weight_ignores_focus_and_quota_converts_to_usec() {
+        let c = cfg(RULES);
+        for focused in [true, false] {
+            assert_eq!(
+                want(&c, "com.valvesoftware.Steam", focused),
+                (w(Some(1000), Some(2_000_000)), "always")
+            );
+        }
+    }
+
+    #[test]
+    fn quota_applies_when_unfocused_with_no_weight() {
+        let c = cfg(RULES);
+        assert_eq!(
+            want(&c, "org.kde.ark", false),
+            (w(None, Some(500_000)), "quota")
+        );
+        assert_eq!(
+            want(&c, "org.kde.ark", true),
+            (w(Some(800), Some(500_000)), "focus")
+        );
     }
 }

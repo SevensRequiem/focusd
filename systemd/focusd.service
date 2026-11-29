@@ -1,0 +1,20 @@
+[Unit]
+Description=Focus-aware cgroup CPU weights
+PartOf=graphical-session.target
+After=graphical-session.target plasma-kwin_wayland.service
+
+[Service]
+ExecStart=%h/.local/bin/focusd
+Restart=on-failure
+CPUWeight=200
+MemoryMax=64M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+RuntimeDirectory=focusd
+RuntimeDirectoryMode=0700
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=graphical-session.target

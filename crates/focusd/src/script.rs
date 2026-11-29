@@ -10,11 +10,19 @@ const SCRIPT: &str = include_str!("../../../kwin/focusd.js");
 /// # Errors
 /// Fails if the directory or file can't be created.
 pub fn write_script(runtime_dir: &Path) -> io::Result<PathBuf> {
+    write_atomic(runtime_dir, "focusd.js", SCRIPT.as_bytes())
+}
+
+/// Atomically replaces `<runtime_dir>/focusd/<name>` (dir 0700, file 0600).
+///
+/// # Errors
+/// Fails if the directory or file can't be created.
+pub fn write_atomic(runtime_dir: &Path, name: &str, contents: &[u8]) -> io::Result<PathBuf> {
     let dir = runtime_dir.join("focusd");
     DirBuilder::new().mode(0o700).recursive(true).create(&dir)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-    let path = dir.join("focusd.js");
-    let tmp = dir.join("focusd.js.tmp");
+    let path = dir.join(name);
+    let tmp = dir.join(format!("{name}.tmp"));
     match fs::remove_file(&tmp) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
@@ -24,7 +32,7 @@ pub fn write_script(runtime_dir: &Path) -> io::Result<PathBuf> {
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    f.write_all(SCRIPT.as_bytes())?;
+    f.write_all(contents)?;
     f.sync_all()?;
     fs::rename(&tmp, &path)?;
     Ok(path)

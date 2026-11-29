@@ -1,10 +1,12 @@
 #![cfg_attr(test, expect(clippy::unwrap_used, reason = "tests may unwrap"))]
 
+pub mod control;
 pub mod kwin;
+pub mod managed;
 pub mod script;
 pub mod service;
+pub mod systemd;
 
-use std::future::poll_fn;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,17 +15,14 @@ use anyhow::Context;
 use focus_core::{config_path, current_uid, load_config};
 use parking_lot::Mutex;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tracing::{error, info, warn};
-use zbus::export::futures_core::Stream;
 use zbus::fdo::DBusProxy;
 use zbus::{Connection, connection};
 
-use service::{Focusd, KWIN, NAME, PATH, Shared};
-
-async fn next<S: Stream>(s: &mut std::pin::Pin<&mut S>) -> Option<S::Item> {
-    poll_fn(|cx| s.as_mut().poll_next(cx)).await
-}
+use control::Control;
+use service::{Focusd, KWIN, NAME, PATH, Shared, next};
+use systemd::Systemd;
 
 async fn load_script(conn: &Connection) {
     let res = async {
@@ -60,9 +59,10 @@ pub async fn run() -> anyhow::Result<()> {
         .unwrap_or_default();
     let state = Arc::new(Mutex::new(Shared {
         config,
-        focused_unit: String::new(),
+        ..Shared::default()
     }));
     let (events, rx) = watch::channel(None);
+    let reload = Arc::new(Notify::new());
 
     let conn = connection::Builder::session()
         .name(NAME)
@@ -74,6 +74,7 @@ pub async fn run() -> anyhow::Result<()> {
             Focusd {
                 state: Arc::clone(&state),
                 events,
+                reload: Arc::clone(&reload),
                 rules_path,
                 ncpus,
             },
@@ -81,11 +82,25 @@ pub async fn run() -> anyhow::Result<()> {
         .build()
         .await
         .context("connecting to the session bus")?;
-    tokio::spawn(service::run_worker(
-        rx,
+
+    let runtime_dir = script::runtime_dir();
+    if runtime_dir.is_none() {
+        warn!("XDG_RUNTIME_DIR is not set: no crash recovery file");
+    }
+    let ctl = Arc::new(Control {
+        sys: Systemd::new(&conn, uid)
+            .await
+            .context("talking to the user systemd manager")?,
         state,
-        zbus::object_server::SignalEmitter::new(&conn, PATH)?,
+        runtime_dir,
         uid,
+    });
+    ctl.restore_leftovers().await;
+    let worker = tokio::spawn(control::run_worker(
+        Arc::clone(&ctl),
+        rx,
+        reload,
+        zbus::object_server::SignalEmitter::new(&conn, PATH)?,
     ));
 
     let bus = DBusProxy::new(&conn).await?;
@@ -117,6 +132,9 @@ pub async fn run() -> anyhow::Result<()> {
             }
         }
     }
+    worker.abort();
+    let _ = worker.await;
+    ctl.restore_all().await;
     kwin::unload(&conn).await;
     Ok(())
 }
