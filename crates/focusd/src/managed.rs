@@ -110,8 +110,8 @@ fn diff(cur: Props, target: Props) -> Vec<Change> {
     v
 }
 
-#[derive(Debug)]
-struct Entry {
+#[derive(Debug, Clone)]
+pub struct Entry {
     orig: Props,
     cur: Props,
     reason: String,
@@ -182,11 +182,18 @@ impl Managed {
         self.map.iter().map(|(k, e)| (k.clone(), e.orig)).collect()
     }
 
-    pub fn take_originals(&mut self) -> Vec<(String, Props)> {
-        std::mem::take(&mut self.map)
-            .into_iter()
-            .map(|(k, e)| (k, e.orig))
-            .collect()
+    /// The unit's state, to hand back to `rollback` if applying a change fails.
+    #[must_use]
+    pub fn entry(&self, unit: &str) -> Option<Entry> {
+        self.map.get(unit).cloned()
+    }
+
+    /// Puts a unit back to the state `entry` returned before an `update`.
+    pub fn rollback(&mut self, unit: &str, entry: Option<Entry>) {
+        match entry {
+            Some(e) => self.map.insert(unit.to_owned(), e),
+            None => self.map.remove(unit),
+        };
     }
 
     /// `(unit, weight focusd set, reason)`; weight 0 means focusd only set a quota.
@@ -406,14 +413,34 @@ mod tests {
     }
 
     #[test]
-    fn forget_and_take() {
+    fn rollback_restores_the_state_before_update() {
+        let mut m = Managed::default();
+        m.update("app-a.scope", Some(Props::default()), W400, "focus");
+        let before = m.entry("app-a.scope");
+        m.update("app-a.scope", None, Props::default(), "");
+        assert!(!m.contains("app-a.scope"));
+        m.rollback("app-a.scope", before);
+        assert_eq!(
+            m.originals(),
+            vec![("app-a.scope".into(), Props::default())]
+        );
+        assert_eq!(m.update("app-a.scope", None, Props::default(), "").len(), 1);
+
+        let none = m.entry("app-b.scope");
+        m.update("app-b.scope", Some(Props::default()), W400, "focus");
+        m.rollback("app-b.scope", none);
+        assert!(!m.contains("app-b.scope"));
+    }
+
+    #[test]
+    fn forget_and_originals() {
         let mut m = Managed::default();
         m.update("app-a.scope", Some(Props::default()), W400, "focus");
         m.update("app-b.scope", Some(Props::default()), W400, "focus");
         assert!(m.forget("app-a.scope"));
         assert!(!m.forget("app-a.scope"));
-        assert_eq!(m.take_originals().len(), 1);
-        assert_eq!(m.names(), Vec::<String>::new());
+        assert_eq!(m.originals().len(), 1);
+        assert_eq!(m.names(), vec!["app-b.scope".to_owned()]);
     }
 
     #[test]

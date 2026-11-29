@@ -50,7 +50,11 @@ impl Control {
                 }
             }
         };
-        let changes = self.state.lock().managed.update(unit, orig, want, reason);
+        let (before, changes) = {
+            let mut s = self.state.lock();
+            let before = s.managed.entry(unit);
+            (before, s.managed.update(unit, orig, want, reason))
+        };
         if changes.is_empty() {
             return;
         }
@@ -77,7 +81,14 @@ impl Control {
                 self.persist().await;
                 return;
             }
-            Err(e) => warn!(unit, error = %e, "SetUnitProperties failed"),
+            Err(e) => {
+                warn!(unit, error = %e, "SetUnitProperties failed, will retry");
+                self.state.lock().managed.rollback(unit, before);
+                if !known {
+                    self.persist().await;
+                }
+                return;
+            }
         }
         if known && !now {
             self.persist().await;
@@ -167,10 +178,23 @@ impl Control {
             }
             self.apply(name, want, reason).await;
         }
+        let names = self.state.lock().managed.names();
         let mut dropped = false;
-        for name in self.state.lock().managed.names() {
-            if !units.iter().any(|(n, _)| *n == name) {
-                dropped |= self.state.lock().managed.forget(&name);
+        for name in names {
+            if units.iter().any(|(n, _)| *n == name) {
+                continue;
+            }
+            match self.sys.confirm_name(&name).await {
+                Ok(Some(unit)) => {
+                    let (want, reason) = {
+                        let s = self.state.lock();
+                        want(&s.config, &unit.app_id(), s.focused_unit == name)
+                    };
+                    self.apply(&name, want, reason).await;
+                }
+                Ok(None) => {}
+                Err(e) if is_gone(&e) => dropped |= self.state.lock().managed.forget(&name),
+                Err(e) => debug!(unit = name, error = %e, "checking the managed unit failed"),
             }
         }
         if dropped {
@@ -198,19 +222,27 @@ impl Control {
         }
     }
 
-    async fn restore_one(&self, unit: &str, orig: Props) {
+    /// False when the restore failed and the unit may still hold focusd's values.
+    async fn restore_one(&self, unit: &str, orig: Props) -> bool {
         match self.sys.set_props(unit, &orig.wire()).await {
             Ok(()) => info!(unit, restored = %orig, "restored"),
             Err(e) if is_gone(&e) => debug!(unit, "unit is gone, nothing to restore"),
-            Err(e) => warn!(unit, error = %e, "restoring failed"),
+            Err(e) => {
+                warn!(unit, error = %e, "restoring failed");
+                return false;
+            }
         }
+        true
     }
 
-    /// Resets every managed unit to the values it had, then clears the set.
+    /// Resets every managed unit to the values it had. Units that fail to
+    /// restore stay in the set and in `managed.toml`.
     pub async fn restore_all(&self) {
-        let entries = self.state.lock().managed.take_originals();
+        let entries = self.state.lock().managed.originals();
         for (unit, orig) in entries {
-            self.restore_one(&unit, orig).await;
+            if self.restore_one(&unit, orig).await {
+                self.state.lock().managed.forget(&unit);
+            }
         }
         self.persist().await;
     }
@@ -223,13 +255,24 @@ impl Control {
         };
         let (path, uid) = (managed::file_path(&dir), self.uid);
         let loaded = tokio::task::spawn_blocking(move || managed::load(&path, uid)).await;
+        let mut failed = Vec::new();
         match loaded {
             Ok(Ok(Some(entries))) => {
                 for (unit, orig) in entries {
-                    match self.sys.confirm_name(&unit).await {
+                    let ok = match self.sys.confirm_name(&unit).await {
                         Ok(Some(_)) => self.restore_one(&unit, orig).await,
-                        Ok(None) => debug!(unit, "leftover is not an app.slice unit, skipped"),
-                        Err(e) => debug!(unit, error = %e, "leftover unit not available, skipped"),
+                        Ok(None) => {
+                            debug!(unit, "leftover is not an app.slice unit, skipped");
+                            true
+                        }
+                        Err(e) if is_gone(&e) => true,
+                        Err(e) => {
+                            warn!(unit, error = %e, "leftover unit not available, keeping it");
+                            false
+                        }
+                    };
+                    if !ok {
+                        failed.push((unit, orig));
                     }
                 }
             }
@@ -237,9 +280,9 @@ impl Control {
             Ok(Err(e)) => warn!(error = format!("{e:#}"), "ignoring invalid managed.toml"),
             Err(e) => warn!(error = %e, "reading managed.toml failed"),
         }
-        let removed = tokio::task::spawn_blocking(move || managed::save(&dir, &[])).await;
+        let removed = tokio::task::spawn_blocking(move || managed::save(&dir, &failed)).await;
         if !matches!(removed, Ok(Ok(()))) {
-            warn!("removing managed.toml failed");
+            warn!("updating managed.toml failed");
         }
     }
 }

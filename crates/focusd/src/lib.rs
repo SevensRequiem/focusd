@@ -44,6 +44,8 @@ async fn load_script(conn: &Connection) {
 /// # Errors
 /// Fails if the bus, the name or the signal handlers can't be set up.
 pub async fn run() -> anyhow::Result<()> {
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
     let uid = current_uid().context("reading own uid")?;
     let ncpus = std::thread::available_parallelism()
         .map_or(1, |n| u32::try_from(n.get()).unwrap_or(u32::MAX));
@@ -115,8 +117,6 @@ pub async fn run() -> anyhow::Result<()> {
         load_script(&conn).await;
     }
 
-    let mut term = signal(SignalKind::terminate())?;
-    let mut int = signal(SignalKind::interrupt())?;
     info!("focusd running");
     loop {
         tokio::select! {
