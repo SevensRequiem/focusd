@@ -1,0 +1,134 @@
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::Path;
+
+use focus_core::{Config, MAX_FILE_BYTES};
+
+/// The same checks focusd applies on `Reload()`: size cap first, then the parser.
+///
+/// # Errors
+/// The message to show next to the editor.
+pub fn validate(text: &str, ncpus: u32) -> Result<(), String> {
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(format!("rules are larger than {MAX_FILE_BYTES} bytes"));
+    }
+    Config::parse(text, ncpus)
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+/// Reads at most the size cap. A missing file is an empty editor.
+pub fn load(path: &Path) -> io::Result<String> {
+    let mut text = String::new();
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(text),
+        Err(e) => return Err(e),
+    };
+    file.take(MAX_FILE_BYTES + 1).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Validates, then writes through a temp file in the same directory and a
+/// rename, so focusd never reads half a file. The directory is created 0700
+/// and the file is 0600.
+pub fn save(path: &Path, text: &str, ncpus: u32) -> Result<(), String> {
+    validate(text, ncpus)?;
+    write_atomic(path, text).map_err(|e| format!("saving {}: {e}", path.display()))
+}
+
+fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("rules path has no directory"))?;
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let tmp = dir.join(format!(".rules.toml.{}.tmp", std::process::id()));
+    let write = || -> io::Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::PathBuf;
+
+    const GOOD: &str =
+        "[focus]\nweight = 400\n[[rule]]\napp = \"org.kde.konsole\"\nnever_boost = true\n";
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("focus-gui-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn valid_rules_pass_and_empty_is_default() {
+        assert!(validate(GOOD, 8).is_ok());
+        assert!(validate("", 8).is_ok());
+    }
+
+    #[test]
+    fn invalid_rules_are_rejected_with_a_message() {
+        for bad in [
+            "[focus]\nweight = 0\n",
+            "[focus]\nweight = 20000\n",
+            "[focus]\nnope = 1\n",
+            "[[rule]]\napp = \"\"\n",
+            "[[rule]]\napp = \"x\"\nquota_percent = 900\n",
+            "[[rule]]\napp = \"x\"\nallowed_cpus = \"0-3\"\n",
+            "not toml [",
+        ] {
+            assert!(!validate(bad, 8).unwrap_err().is_empty(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn oversize_rules_are_rejected() {
+        let big = "#".repeat(usize::try_from(MAX_FILE_BYTES).unwrap() + 1);
+        assert!(validate(&big, 8).unwrap_err().contains("larger"));
+        assert!(validate(&big[1..], 8).is_ok());
+    }
+
+    #[test]
+    fn invalid_text_is_not_written() {
+        let dir = scratch("invalid");
+        let path = dir.join("focusd/rules.toml");
+        assert!(save(&path, "[focus]\nweight = 0\n", 8).is_err());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn save_creates_private_dir_and_file_and_replaces() {
+        let dir = scratch("save");
+        let path = dir.join("focusd/rules.toml");
+        save(&path, GOOD, 8).unwrap();
+        assert_eq!(load(&path).unwrap(), GOOD);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,
+            0o700
+        );
+        save(&path, "", 8).unwrap();
+        assert_eq!(load(&path).unwrap(), "");
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn missing_file_loads_empty() {
+        assert_eq!(load(&scratch("missing").join("rules.toml")).unwrap(), "");
+    }
+}

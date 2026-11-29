@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 pub const DEFAULT_WEIGHT: u32 = 100;
 const MAX_WEIGHT: u32 = 10_000;
-const MAX_FILE_BYTES: u64 = 64 * 1024;
+pub const MAX_FILE_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {

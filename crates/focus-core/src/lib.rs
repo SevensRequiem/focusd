@@ -4,4 +4,6 @@ mod cgroup;
 mod rules;
 
 pub use cgroup::{Unit, current_uid, parse_cgroup, unit_for_pid};
-pub use rules::{Config, ConfigError, DEFAULT_WEIGHT, Rule, config_path, load_config};
+pub use rules::{
+    Config, ConfigError, DEFAULT_WEIGHT, MAX_FILE_BYTES, Rule, config_path, load_config,
+};

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=focus-gui
+Comment=Focus-aware CPU weights and sched_ext scheduler
+Exec=focus-gui
+Icon=preferences-system-performance
+Categories=System;Settings;
+StartupWMClass=moe.requiem.focus-gui
