@@ -1,0 +1,14 @@
+/*
+!/.gitignore
+!/Cargo.toml
+!/Cargo.lock
+!/rust-toolchain.toml
+!/deny.toml
+!/rustfmt.toml
+!/clippy.toml
+!/LICENSE*
+!/crates/
+!/kwin/
+!/systemd/
+*.md
+target/
