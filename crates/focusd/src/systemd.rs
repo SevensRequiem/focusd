@@ -56,8 +56,11 @@ pub trait Manager {
 trait SysUnit {
     #[zbus(property)]
     fn id(&self) -> zbus::Result<String>;
+    #[zbus(property)]
     fn load_state(&self) -> zbus::Result<String>;
+    #[zbus(property)]
     fn active_state(&self) -> zbus::Result<String>;
+    #[zbus(property)]
     fn transient(&self) -> zbus::Result<bool>;
 }
 
