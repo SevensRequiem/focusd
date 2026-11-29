@@ -91,6 +91,12 @@ impl Change {
     }
 }
 
+/// Differs from every valid value, so a diff against it lists both properties.
+const UNKNOWN: Props = Props {
+    weight: Some(0),
+    quota: Some(0),
+};
+
 fn diff(cur: Props, target: Props) -> Vec<Change> {
     let mut v = Vec::new();
     if cur.weight != target.weight {
@@ -113,7 +119,9 @@ fn diff(cur: Props, target: Props) -> Vec<Change> {
 #[derive(Debug, Clone)]
 pub struct Entry {
     orig: Props,
-    cur: Props,
+    /// What focusd last set, or `None` when the unit's values are unknown (a
+    /// leftover from a crash, or a call that may or may not have applied).
+    cur: Option<Props>,
     reason: String,
 }
 
@@ -145,7 +153,7 @@ impl Managed {
                 unit.to_owned(),
                 Entry {
                     orig,
-                    cur: orig,
+                    cur: Some(orig),
                     reason: String::new(),
                 },
             );
@@ -157,8 +165,8 @@ impl Managed {
             weight: want.weight.or(entry.orig.weight),
             quota: want.quota.or(entry.orig.quota),
         };
-        let changes = diff(entry.cur, target);
-        entry.cur = target;
+        let changes = diff(entry.cur.unwrap_or(UNKNOWN), target);
+        entry.cur = Some(target);
         reason.clone_into(&mut entry.reason);
         if target == entry.orig {
             self.map.remove(unit);
@@ -188,12 +196,39 @@ impl Managed {
         self.map.get(unit).cloned()
     }
 
-    /// Puts a unit back to the state `entry` returned before an `update`.
-    pub fn rollback(&mut self, unit: &str, entry: Option<Entry>) {
-        match entry {
-            Some(e) => self.map.insert(unit.to_owned(), e),
-            None => self.map.remove(unit),
-        };
+    /// After a failed apply: puts the unit back to the state `entry` returned
+    /// before the `update` (or, for a new unit, to `orig`), with its current
+    /// values unknown. The call may have gone through, so the unit stays
+    /// tracked and the next `update` re-sends everything.
+    pub fn rollback(&mut self, unit: &str, entry: Option<Entry>, orig: Option<Props>) {
+        let entry = entry.or_else(|| {
+            orig.map(|orig| Entry {
+                orig,
+                cur: None,
+                reason: String::new(),
+            })
+        });
+        if let Some(mut e) = entry {
+            e.cur = None;
+            self.map.insert(unit.to_owned(), e);
+        }
+    }
+
+    /// Tracks a unit left over from a crash: it may still hold focusd's values.
+    pub fn adopt(&mut self, unit: &str, orig: Props) {
+        self.map.insert(
+            unit.to_owned(),
+            Entry {
+                orig,
+                cur: None,
+                reason: "leftover".to_owned(),
+            },
+        );
+    }
+
+    #[must_use]
+    pub fn orig(&self, unit: &str) -> Option<Props> {
+        self.map.get(unit).map(|e| e.orig)
     }
 
     /// `(unit, weight focusd set, reason)`; weight 0 means focusd only set a quota.
@@ -202,10 +237,9 @@ impl Managed {
         self.map
             .iter()
             .map(|(k, e)| {
-                let w = if e.cur.weight == e.orig.weight {
-                    0
-                } else {
-                    e.cur.weight.unwrap_or(0)
+                let w = match e.cur {
+                    Some(c) if c.weight != e.orig.weight => c.weight.unwrap_or(0),
+                    _ => 0,
                 };
                 (k.clone(), w, e.reason.clone())
             })
@@ -419,17 +453,40 @@ mod tests {
         let before = m.entry("app-a.scope");
         m.update("app-a.scope", None, Props::default(), "");
         assert!(!m.contains("app-a.scope"));
-        m.rollback("app-a.scope", before);
+        m.rollback("app-a.scope", before, None);
         assert_eq!(
             m.originals(),
             vec![("app-a.scope".into(), Props::default())]
         );
-        assert_eq!(m.update("app-a.scope", None, Props::default(), "").len(), 1);
+        assert_eq!(m.update("app-a.scope", None, Props::default(), "").len(), 2);
+    }
 
+    #[test]
+    fn failed_new_unit_stays_tracked_and_resends() {
+        let mut m = Managed::default();
+        let orig = Props {
+            weight: Some(50),
+            quota: None,
+        };
         let none = m.entry("app-b.scope");
-        m.update("app-b.scope", Some(Props::default()), W400, "focus");
-        m.rollback("app-b.scope", none);
-        assert!(!m.contains("app-b.scope"));
+        m.update("app-b.scope", Some(orig), W400, "focus");
+        m.rollback("app-b.scope", none, Some(orig));
+        assert_eq!(m.originals(), vec![("app-b.scope".into(), orig)]);
+        assert_eq!(m.update("app-b.scope", None, W400, "focus").len(), 2);
+        assert_eq!(m.update("app-b.scope", None, W400, "focus"), Vec::new());
+    }
+
+    #[test]
+    fn adopted_leftover_is_tracked_and_restored_by_the_next_update() {
+        let mut m = Managed::default();
+        let orig = Props::default();
+        m.adopt("app-a.scope", orig);
+        assert_eq!(m.originals(), vec![("app-a.scope".into(), orig)]);
+        assert_eq!(m.orig("app-a.scope"), Some(orig));
+        let c = m.update("app-a.scope", None, Props::default(), "");
+        assert_eq!(c.len(), 2);
+        assert!(c.iter().all(|c| c.new.is_none()));
+        assert!(!m.contains("app-a.scope"));
     }
 
     #[test]

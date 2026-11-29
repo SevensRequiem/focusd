@@ -1,12 +1,15 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
 
 use focus_core::{Unit, unit_for_pid};
+use parking_lot::Mutex;
 use tokio::sync::{Notify, watch};
 use tracing::{debug, info, warn};
-use zbus::ObjectPath;
+use zbus::export::futures_core::Stream;
 use zbus::object_server::SignalEmitter;
+use zbus::{ObjectPath, OwnedObjectPath};
 
 use crate::managed::{self, Props, Val, unit_from_name};
 use crate::service::{FocusEvent, Focusd, SharedState, next, want};
@@ -83,10 +86,7 @@ impl Control {
             }
             Err(e) => {
                 warn!(unit, error = %e, "SetUnitProperties failed, will retry");
-                self.state.lock().managed.rollback(unit, before);
-                if !known {
-                    self.persist().await;
-                }
+                self.state.lock().managed.rollback(unit, before, orig);
                 return;
             }
         }
@@ -193,7 +193,7 @@ impl Control {
                     self.apply(&name, want, reason).await;
                 }
                 Ok(None) => {}
-                Err(e) if is_gone(&e) => dropped |= self.state.lock().managed.forget(&name),
+                Err(e) if is_gone(&e) => dropped |= self.release(&name).await,
                 Err(e) => debug!(unit = name, error = %e, "checking the managed unit failed"),
             }
         }
@@ -216,10 +216,21 @@ impl Control {
     }
 
     async fn on_removed(&self, id: &str) {
-        if self.state.lock().managed.forget(id) {
+        if self.release(id).await {
             debug!(unit = id, "managed unit removed");
             self.persist().await;
         }
+    }
+
+    /// Forgets a managed unit that is no longer loaded, after writing its
+    /// original values back: a unit with a unit file keeps focusd's runtime
+    /// drop-in past its unload, a transient one answers "gone". Returns true
+    /// when the unit left the set.
+    async fn release(&self, unit: &str) -> bool {
+        let Some(orig) = self.state.lock().managed.orig(unit) else {
+            return false;
+        };
+        self.restore_one(unit, orig).await && self.state.lock().managed.forget(unit)
     }
 
     /// False when the restore failed and the unit may still hold focusd's values.
@@ -280,10 +291,44 @@ impl Control {
             Ok(Err(e)) => warn!(error = format!("{e:#}"), "ignoring invalid managed.toml"),
             Err(e) => warn!(error = %e, "reading managed.toml failed"),
         }
-        let removed = tokio::task::spawn_blocking(move || managed::save(&dir, &failed)).await;
-        if !matches!(removed, Ok(Ok(()))) {
-            warn!("updating managed.toml failed");
+        {
+            let mut s = self.state.lock();
+            for (unit, orig) in &failed {
+                s.managed.adopt(unit, *orig);
+            }
         }
+        self.persist().await;
+    }
+}
+
+/// Unit signals waiting for the worker, by unit name; the last signal for a
+/// name wins. `Some(path)` is a new unit, `None` a removed one.
+type Pending = Arc<Mutex<BTreeMap<String, Option<OwnedObjectPath>>>>;
+
+/// More distinct names than this is a flood; the rest wait for the next sweep.
+const MAX_PENDING: usize = 4096;
+
+/// Reads a signal stream without awaiting any D-Bus call, so zbus's socket
+/// reader is never blocked behind a full signal queue.
+async fn drain<S: Stream + Send + 'static>(
+    stream: S,
+    pending: Pending,
+    wake: Arc<Notify>,
+    pick: impl Fn(S::Item) -> Option<(String, Option<OwnedObjectPath>)> + Send,
+) {
+    let mut stream = pin!(stream);
+    while let Some(item) = next(&mut stream).await {
+        let Some((id, path)) = pick(item) else {
+            continue;
+        };
+        {
+            let mut p = pending.lock();
+            if p.len() >= MAX_PENDING && !p.contains_key(&id) {
+                continue;
+            }
+            p.insert(id, path);
+        }
+        wake.notify_one();
     }
 }
 
@@ -307,7 +352,17 @@ pub async fn run_worker(
             return;
         }
     };
-    let (mut added, mut removed) = (pin!(added), pin!(removed));
+    let pending = Pending::default();
+    let wake = Arc::new(Notify::new());
+    let readers = [
+        tokio::spawn(drain(added, pending.clone(), wake.clone(), |sig| {
+            let a = sig.args().ok()?;
+            Some((a.id().clone(), Some(a.unit().clone())))
+        })),
+        tokio::spawn(drain(removed, pending.clone(), wake.clone(), |sig| {
+            Some((sig.args().ok()?.id().clone(), None))
+        })),
+    ];
     ctl.sweep().await;
     loop {
         tokio::select! {
@@ -323,16 +378,18 @@ pub async fn run_worker(
                 }
             }
             () = reload.notified() => ctl.sweep().await,
-            Some(sig) = next(&mut added) => {
-                if let Ok(a) = sig.args() {
-                    ctl.on_new(a.id(), a.unit().as_ref()).await;
-                }
-            }
-            Some(sig) = next(&mut removed) => {
-                if let Ok(a) = sig.args() {
-                    ctl.on_removed(a.id()).await;
+            () = wake.notified() => {
+                let batch = std::mem::take(&mut *pending.lock());
+                for (id, path) in batch {
+                    match path {
+                        Some(path) => ctl.on_new(&id, path.as_ref()).await,
+                        None => ctl.on_removed(&id).await,
+                    }
                 }
             }
         }
+    }
+    for r in &readers {
+        r.abort();
     }
 }
