@@ -1,7 +1,8 @@
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use focus_core::{Config, Unit, load_config, unit_for_pid};
+use parking_lot::Mutex;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use zbus::fdo::{self, DBusProxy};
@@ -28,8 +29,16 @@ pub struct Shared {
 
 pub type SharedState = Arc<Mutex<Shared>>;
 
-pub fn lock(state: &SharedState) -> MutexGuard<'_, Shared> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
+const MAX_CLASS_CHARS: usize = 255;
+
+/// The class is set by the window's client: drop control characters and cap
+/// the length before it reaches a log line.
+#[must_use]
+pub fn clean_class(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_CLASS_CHARS)
+        .collect()
 }
 
 /// True only when the sender is the current owner of `org.kde.KWin`.
@@ -96,18 +105,22 @@ impl Focusd {
         };
         self.events.send_replace(Some(FocusEvent {
             pid,
-            resource_class,
+            resource_class: clean_class(&resource_class),
         }));
         Ok(())
     }
 
-    fn reload(&self) -> fdo::Result<()> {
+    async fn reload(&self) -> fdo::Result<()> {
         let Some(path) = &self.rules_path else {
             return Err(fdo::Error::Failed("no rules path".into()));
         };
-        match load_config(path, self.ncpus) {
+        let (p, ncpus) = (path.clone(), self.ncpus);
+        let loaded = tokio::task::spawn_blocking(move || load_config(&p, ncpus))
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        match loaded {
             Ok(cfg) => {
-                lock(&self.state).config = cfg;
+                self.state.lock().config = cfg;
                 info!(path = %path.display(), "rules reloaded");
                 Ok(())
             }
@@ -119,7 +132,7 @@ impl Focusd {
     }
 
     fn status(&self) -> (String, Vec<(String, u32, String)>) {
-        (lock(&self.state).focused_unit.clone(), Vec::new())
+        (self.state.lock().focused_unit.clone(), Vec::new())
     }
 
     #[zbus(signal)]
@@ -138,20 +151,25 @@ pub async fn run_worker(
         let Some(ev) = events.borrow_and_update().clone() else {
             continue;
         };
-        let Some(unit) = unit_for_pid(ev.pid, uid) else {
+        let pid = ev.pid;
+        let unit = tokio::task::spawn_blocking(move || unit_for_pid(pid, uid))
+            .await
+            .ok()
+            .flatten();
+        let Some(unit) = unit else {
             debug!(pid = ev.pid, "pid is not in an app.slice unit, ignoring");
             continue;
         };
-        let p = plan(&lock(&state).config, &unit);
+        let p = plan(&state.lock().config, &unit);
         info!(
             unit = %p.unit,
-            app_id = %p.app_id,
-            class = %ev.resource_class,
+            app_id = ?p.app_id,
+            class = ?ev.resource_class,
             rule = ?p.rule,
             would_set = p.weight,
             "focus changed"
         );
-        lock(&state).focused_unit.clone_from(&p.unit);
+        state.lock().focused_unit.clone_from(&p.unit);
         if let Err(e) = Focusd::focus_changed(&emitter, &p.unit).await {
             warn!(error = %e, "emitting FocusChanged failed");
         }
@@ -170,6 +188,12 @@ mod tests {
         assert!(!sender_is_kwin(None, Some(":1.5")));
         assert!(!sender_is_kwin(Some(":1.5"), None));
         assert!(!sender_is_kwin(None, None));
+    }
+
+    #[test]
+    fn class_is_stripped_and_capped() {
+        assert_eq!(clean_class("x\n\u{1b}[31mWARN"), "x[31mWARN");
+        assert_eq!(clean_class(&"a".repeat(1000)).len(), MAX_CLASS_CHARS);
     }
 
     #[test]

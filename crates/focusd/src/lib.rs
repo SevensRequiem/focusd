@@ -6,10 +6,12 @@ pub mod service;
 
 use std::future::poll_fn;
 use std::pin::pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use focus_core::{config_path, current_uid, load_config};
+use parking_lot::Mutex;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
@@ -27,7 +29,9 @@ async fn load_script(conn: &Connection) {
     let res = async {
         let dir =
             script::runtime_dir().context("XDG_RUNTIME_DIR is not set to an absolute path")?;
-        let path = script::write_script(&dir).context("writing the KWin script")?;
+        let path = tokio::task::spawn_blocking(move || script::write_script(&dir))
+            .await?
+            .context("writing the KWin script")?;
         kwin::load(conn, &path).await
     }
     .await;
@@ -62,6 +66,9 @@ pub async fn run() -> anyhow::Result<()> {
 
     let conn = connection::Builder::session()
         .name(NAME)
+        .allow_name_replacements(false)
+        .replace_existing_names(false)
+        .method_timeout(Duration::from_secs(5))
         .serve_at(
             PATH,
             Focusd {
@@ -82,7 +89,9 @@ pub async fn run() -> anyhow::Result<()> {
     ));
 
     let bus = DBusProxy::new(&conn).await?;
-    let changes = bus.receive_name_owner_changed().await?;
+    let changes = bus
+        .receive_name_owner_changed_with_args(&[(0, KWIN)])
+        .await?;
     let mut changes = pin!(changes);
     if bus
         .name_has_owner(zbus::names::BusName::from_static_str(KWIN)?)
