@@ -85,8 +85,12 @@ pub fn want(config: &Config, app_id: &str, focused: bool) -> (Props, &'static st
         (Some(w), "always")
     } else if focused && !rule.never_boost {
         (Some(config.weight_for(app_id, true)), "focus")
-    } else {
+    } else if rule.background_weight.is_some() {
         (rule.background_weight, "background")
+    } else if focused {
+        (None, "never_boost")
+    } else {
+        (None, "unfocused")
     };
     let reason = if weight.is_none() && quota.is_some() {
         "quota"
@@ -223,8 +227,14 @@ mod tests {
     #[test]
     fn never_boost_stays_at_background() {
         let c = cfg(RULES);
-        assert_eq!(want(&c, "org.kde.konsole", true).0, Props::default());
-        assert_eq!(want(&c, "org.kde.konsole", false).0, Props::default());
+        assert_eq!(
+            want(&c, "org.kde.konsole", true),
+            (Props::default(), "never_boost")
+        );
+        assert_eq!(
+            want(&c, "org.kde.konsole", false),
+            (Props::default(), "unfocused")
+        );
     }
 
     #[test]

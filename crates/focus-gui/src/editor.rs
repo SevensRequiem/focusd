@@ -76,16 +76,33 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     use std::path::PathBuf;
 
     const GOOD: &str =
         "[focus]\nweight = 400\n[[rule]]\napp = \"org.kde.konsole\"\nnever_boost = true\n";
 
-    fn scratch(tag: &str) -> PathBuf {
+    // A non-recursive 0700 create fails on a directory planted by another user,
+    // so the tests never write through someone else's symlinks.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn join(&self, p: &str) -> PathBuf {
+            self.0.join(p)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(tag: &str) -> Scratch {
         let dir = std::env::temp_dir().join(format!("focus-gui-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        dir
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        Scratch(dir)
     }
 
     #[test]
@@ -121,7 +138,7 @@ mod tests {
         let dir = scratch("invalid");
         let path = dir.join("focusd/rules.toml");
         assert!(save(&path, "[focus]\nweight = 0\n", 8).is_err());
-        assert!(!dir.exists());
+        assert!(!dir.join("focusd").exists());
     }
 
     #[test]
@@ -138,13 +155,11 @@ mod tests {
         save(&path, "", 8).unwrap();
         assert_eq!(load(&path).unwrap(), "");
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn fifo_is_rejected_without_blocking() {
         let dir = scratch("fifo");
-        fs::create_dir_all(&dir).unwrap();
         let fifo = dir.join("rules.toml");
         let status = std::process::Command::new("mkfifo")
             .arg("--")
@@ -153,13 +168,11 @@ mod tests {
             .unwrap();
         assert!(status.success());
         assert!(load(&fifo).is_err());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn unreadable_content_is_an_error_not_an_empty_editor() {
         let dir = scratch("badcontent");
-        fs::create_dir_all(&dir).unwrap();
         let path = dir.join("rules.toml");
         let cap = usize::try_from(MAX_FILE_BYTES).unwrap();
 
@@ -174,7 +187,6 @@ mod tests {
 
         fs::write(&path, "#".repeat(cap)).unwrap();
         assert_eq!(load(&path).unwrap().len(), cap);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
